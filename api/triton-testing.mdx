@@ -1,0 +1,306 @@
+---
+title: "triton.testing — benchmarking and correctness helpers"
+description: "API reference for triton.testing: do_bench, do_bench_cudagraph, perf_report, Benchmark, Mark, and assert_close for profiling and validating Triton kernels."
+---
+
+The `triton.testing` module provides utilities for measuring GPU kernel performance and validating numerical correctness. The benchmarking API follows a two-level design: `do_bench` measures the wall time of a single callable, while `Benchmark` and `perf_report` orchestrate parameter sweeps and produce comparison plots suitable for performance analysis across kernel variants.
+
+## `do_bench`
+
+```python
+triton.testing.do_bench(
+    fn,
+    warmup=25,
+    rep=100,
+    grad_to_none=None,
+    quantiles=None,
+    return_mode="mean",
+) -> float | list[float]
+```
+
+Benchmarks `fn` on the GPU. The function runs an initial warmup phase to get the GPU to steady state, then records timing events across many repetitions. The L2 cache is flushed before each repetition to get a realistic cold-cache measurement.
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="fn" type="Callable" required>
+      Zero-argument callable to benchmark. Typically a lambda that captures the kernel and its arguments.
+    </ParamField>
+    <ParamField path="warmup" type="int">
+      Approximate warmup duration in milliseconds. The actual number of warmup iterations is computed from an initial timing estimate. Default: `25`.
+    </ParamField>
+    <ParamField path="rep" type="int">
+      Approximate measurement duration in milliseconds. Default: `100`.
+    </ParamField>
+    <ParamField path="grad_to_none" type="list[torch.Tensor]">
+      Tensors whose `.grad` attribute will be set to `None` before each repetition. Use this when benchmarking backward passes to prevent gradient accumulation from skewing results.
+    </ParamField>
+    <ParamField path="quantiles" type="list[float]">
+      If provided, returns the specified quantiles of the timing distribution instead of the summary statistic. For example, `[0.5, 0.2, 0.8]` returns the median, 20th, and 80th percentile.
+    </ParamField>
+    <ParamField path="return_mode" type='"min" | "max" | "mean" | "median" | "all"'>
+      Which statistic to return when `quantiles` is `None`. `"all"` returns the raw list of per-repetition timings. Default: `"mean"`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+```python
+import triton.testing
+
+ms = triton.testing.do_bench(lambda: my_kernel[grid](x, y, out, N=N))
+print(f"{ms:.3f} ms")
+
+# With quantiles for error bars
+ms, ms_min, ms_max = triton.testing.do_bench(
+    lambda: my_kernel[grid](x, y, out, N=N),
+    quantiles=[0.5, 0.2, 0.8],
+)
+```
+
+<Note>
+`do_bench` flushes the L2 cache between repetitions using a large dummy allocation. This gives a stable, realistic measurement for memory-bound kernels. For kernels that fit entirely in L2, consider `do_bench_cudagraph` to measure compute throughput without memory latency.
+</Note>
+
+---
+
+## `do_bench_cudagraph`
+
+```python
+triton.testing.do_bench_cudagraph(
+    fn,
+    rep=20,
+    grad_to_none=None,
+    quantiles=None,
+    return_mode="mean",
+) -> float | list[float]
+```
+
+Like `do_bench`, but replays a pre-captured CUDA graph. This eliminates host-side dispatch overhead and gives a more accurate measurement of raw GPU throughput. The L2 cache is **not** flushed between runs.
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="fn" type="Callable" required>
+      Zero-argument callable. It is captured into a CUDA graph then replayed `n_repeat` times per timing call.
+    </ParamField>
+    <ParamField path="rep" type="int">
+      Target measurement duration in milliseconds. Default: `20`.
+    </ParamField>
+    <ParamField path="grad_to_none" type="list[torch.Tensor]">
+      Tensors whose `.grad` is set to `None` inside the captured graph.
+    </ParamField>
+    <ParamField path="quantiles" type="list[float]">
+      Quantiles of the timing distribution to return.
+    </ParamField>
+    <ParamField path="return_mode" type='"min" | "max" | "mean" | "median" | "all"'>
+      Summary statistic. Default: `"mean"`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `triton.testing.Benchmark`
+
+A `Benchmark` object describes one performance experiment: a set of x-axis values, one or more lines to compare, and fixed keyword arguments.
+
+```python
+triton.testing.Benchmark(
+    x_names,
+    x_vals,
+    line_arg,
+    line_vals,
+    line_names,
+    plot_name,
+    args,
+    xlabel="",
+    ylabel="",
+    x_log=False,
+    y_log=False,
+    styles=None,
+)
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="x_names" type="list[str]" required>
+      Names of the function arguments that vary along the x axis (e.g., `["N"]`). If multiple names are given and `x_vals` is a list of scalars, all named arguments receive the same value.
+    </ParamField>
+    <ParamField path="x_vals" type="list[Any]" required>
+      Values to sweep over on the x axis. Can be a list of scalars or a list of tuples (one element per name in `x_names`).
+    </ParamField>
+    <ParamField path="line_arg" type="str" required>
+      Name of the argument whose variation produces separate lines (e.g., `"provider"`).
+    </ParamField>
+    <ParamField path="line_vals" type="list[Any]" required>
+      Values for `line_arg`, one per line on the plot.
+    </ParamField>
+    <ParamField path="line_names" type="list[str]" required>
+      Display labels for each line in the legend.
+    </ParamField>
+    <ParamField path="plot_name" type="str" required>
+      File stem used for `{plot_name}.png` and `{plot_name}.csv` output files.
+    </ParamField>
+    <ParamField path="args" type="dict[str, Any]" required>
+      Additional keyword arguments passed unchanged to the benchmarked function on every call.
+    </ParamField>
+    <ParamField path="xlabel" type="str">
+      X-axis label. Defaults to the first name in `x_names`.
+    </ParamField>
+    <ParamField path="ylabel" type="str">
+      Y-axis label (e.g., `"TFLOPS"` or `"GB/s"`).
+    </ParamField>
+    <ParamField path="x_log" type="bool">
+      Use logarithmic scale on the x axis. Default: `False`.
+    </ParamField>
+    <ParamField path="y_log" type="bool">
+      Use logarithmic scale on the y axis. Default: `False`.
+    </ParamField>
+    <ParamField path="styles" type="list[tuple[str, str]]">
+      Per-line `(color, linestyle)` tuples passed to matplotlib.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `perf_report`
+
+```python
+triton.testing.perf_report(benchmarks) -> decorator
+```
+
+A decorator factory. Wraps a benchmarking function and returns a `Mark` object whose `.run()` method executes the sweep, prints a table, and optionally saves plots.
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="benchmarks" type="Benchmark | list[Benchmark]" required>
+      One or more `Benchmark` objects describing the parameter sweep.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+The decorated function receives the x-axis values expanded as keyword arguments plus the `line_arg` value and any fixed `args`. It should return a scalar timing or a `(mean, min, max)` tuple.
+
+```python
+@triton.testing.perf_report(bench)
+def run(N, provider):
+    fn = lambda: triton_kernel[grid](x, y, out, N=N) if provider == "triton" else torch_fn(x, y)
+    ms, ms_min, ms_max = triton.testing.do_bench(fn, quantiles=[0.5, 0.2, 0.8])
+    return ms, ms_min, ms_max
+```
+
+---
+
+## `Mark` and `.run()`
+
+`perf_report` returns a `Mark` object. Call `.run()` to execute the benchmark suite.
+
+```python
+mark.run(
+    show_plots=False,
+    print_data=False,
+    save_path="",
+    return_df=False,
+)
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="show_plots" type="bool">
+      Display matplotlib plots interactively. Default: `False`.
+    </ParamField>
+    <ParamField path="print_data" type="bool">
+      Print results as a pandas DataFrame to stdout. Default: `False`.
+    </ParamField>
+    <ParamField path="save_path" type="str">
+      Directory to write `{plot_name}.png` and `{plot_name}.csv` files. Empty string disables saving. Default: `""`.
+    </ParamField>
+    <ParamField path="return_df" type="bool">
+      Return the results as a pandas DataFrame (or list of DataFrames for multiple benchmarks). Default: `False`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `assert_close`
+
+```python
+triton.testing.assert_close(x, y, atol=None, rtol=None, err_msg="")
+```
+
+Asserts that `x` and `y` are element-wise close within tolerances. Accepts scalars, lists, numpy arrays, and PyTorch tensors.
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="x" type="scalar | list | np.ndarray | torch.Tensor" required>
+      First value to compare.
+    </ParamField>
+    <ParamField path="y" type="scalar | list | np.ndarray | torch.Tensor" required>
+      Second value to compare.
+    </ParamField>
+    <ParamField path="atol" type="float | Callable">
+      Absolute tolerance. If callable, receives `dtype` and returns a float. Default: `1e-2`.
+    </ParamField>
+    <ParamField path="rtol" type="float | Callable">
+      Relative tolerance. Default: `0.0`.
+    </ParamField>
+    <ParamField path="err_msg" type="str">
+      Prefix for the assertion error message.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Complete benchmarking example
+
+The following example benchmarks a Triton vector-addition kernel against PyTorch's built-in addition across several problem sizes.
+
+```python
+import torch
+import triton
+import triton.language as tl
+import triton.testing
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, N: tl.constexpr):
+    pid = tl.program_id(0)
+    offsets = pid * N + tl.arange(0, N)
+    tl.store(out_ptr + offsets, tl.load(x_ptr + offsets) + tl.load(y_ptr + offsets))
+
+
+bench = triton.testing.Benchmark(
+    x_names=["N"],
+    x_vals=[2**i for i in range(10, 26)],
+    line_arg="provider",
+    line_vals=["triton", "torch"],
+    line_names=["Triton", "PyTorch"],
+    styles=[("blue", "-"), ("green", "--")],
+    ylabel="GB/s",
+    plot_name="vector-add-bandwidth",
+    args={},
+)
+
+
+@triton.testing.perf_report(bench)
+def benchmark(N, provider):
+    x = torch.rand(N, device="cuda", dtype=torch.float32)
+    y = torch.rand(N, device="cuda", dtype=torch.float32)
+    out = torch.empty(N, device="cuda")
+
+    if provider == "triton":
+        fn = lambda: add_kernel[(1,)](x, y, out, N=N)
+    else:
+        fn = lambda: torch.add(x, y, out=out)
+
+    ms, ms_min, ms_max = triton.testing.do_bench(fn, quantiles=[0.5, 0.2, 0.8])
+    gbps = lambda ms: 3 * x.numel() * x.element_size() / ms * 1e-6
+    return gbps(ms), gbps(ms_max), gbps(ms_min)
+
+
+benchmark.run(print_data=True, save_path=".")
+```
+
+<Tip>
+Return a `(mean, min, max)` triple from your benchmark function to get shaded confidence-interval bands in the output plot.
+</Tip>

@@ -1,0 +1,324 @@
+---
+title: "triton module — JIT, autotuning, and utilities"
+description: "Reference for the top-level triton Python module: @triton.jit, @triton.autotune, @triton.heuristics, triton.Config, triton.compile, and grid utilities."
+---
+
+The `triton` top-level module provides the decorators and utilities you need to write, compile, and launch GPU kernels. The two most important entry points are `@triton.jit`, which JIT-compiles a Python function into a GPU kernel, and `@triton.autotune`, which searches over a set of `triton.Config` objects to find the best launch parameters for a given input shape.
+
+## `@triton.jit`
+
+Compiles a Python function into a Triton GPU kernel. The decorated function can call any function from `triton.language` and other `@jit`-decorated functions. Arguments whose type annotation is `tl.constexpr` become compile-time constants; all other arguments are runtime values passed via kernel launch.
+
+```python
+@triton.jit(
+    do_not_specialize=None,
+    debug=None,
+    noinline=None,
+)
+def fn(arg, ...):
+    ...
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="fn" type="Callable">
+      The Python function to JIT-compile. When used without arguments (`@triton.jit`), the function is passed directly. When used with keyword arguments (`@triton.jit(...)`), returns a decorator.
+    </ParamField>
+    <ParamField path="do_not_specialize" type="list[int | str]">
+      Names or positional indices of arguments that should **not** trigger kernel recompilation when their value changes. By default, integer arguments cause specialization (separate compiled variants) for each distinct value seen. Pass argument names here to disable that behavior.
+    </ParamField>
+    <ParamField path="do_not_specialize_on_alignment" type="list[int | str]">
+      Names or positional indices of pointer arguments for which alignment should not be used as a specialization key.
+    </ParamField>
+    <ParamField path="debug" type="bool">
+      Enable debug mode. Adds bounds-checking and extra validation at the cost of performance.
+    </ParamField>
+    <ParamField path="noinline" type="bool">
+      Prevent the compiler from inlining this function at call sites. Useful when you want to inspect compiled output for helper functions.
+    </ParamField>
+    <ParamField path="launch_metadata" type="Callable | None">
+      Optional callable that receives bound kernel arguments and returns a metadata object forwarded to `launch_enter_hook` / `launch_exit_hook`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+### Launching a kernel
+
+A JIT-compiled kernel is launched by indexing with a grid and calling the result.
+
+```python
+import triton
+import triton.language as tl
+import torch
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, N: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * N + tl.arange(0, N)
+    x = tl.load(x_ptr + offs)
+    y = tl.load(y_ptr + offs)
+    tl.store(out_ptr + offs, x + y)
+
+N = 1024
+x = torch.rand(N, device="cuda")
+y = torch.rand(N, device="cuda")
+out = torch.empty(N, device="cuda")
+
+# grid is a tuple (or callable) that determines how many program instances launch
+add_kernel[(1,)](x, y, out, N=N)
+```
+
+<Tip>
+When `grid` is a callable it receives a dict of the bound kernel arguments, which makes it easy to compute the grid size from the input shapes:
+
+```python
+grid = lambda args: (triton.cdiv(args["N"], 128),)
+add_kernel[grid](x, y, out, N=N)
+```
+</Tip>
+
+---
+
+## `@triton.autotune`
+
+Wraps a `@triton.jit` kernel and automatically selects the best `triton.Config` the first time the kernel is called with a new combination of `key` argument values. Subsequent calls with the same key values reuse the cached best config.
+
+```python
+@triton.autotune(
+    configs,
+    key,
+    prune_configs_by=None,
+    reset_to_zero=None,
+    restore_value=None,
+    pre_hook=None,
+    post_hook=None,
+    do_bench=None,
+    cache_results=False,
+)
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="configs" type="list[triton.Config]" required>
+      List of configurations to benchmark against each other.
+    </ParamField>
+    <ParamField path="key" type="list[str]" required>
+      Names of kernel arguments whose change in value triggers re-evaluation of all configs. Typically the problem dimensions (e.g., `["M", "N", "K"]`).
+    </ParamField>
+    <ParamField path="prune_configs_by" type="dict">
+      Optional dict with keys `"perf_model"`, `"top_k"`, and `"early_config_prune"` for pruning the search space before benchmarking.
+    </ParamField>
+    <ParamField path="reset_to_zero" type="list[str]">
+      Names of output tensors to zero before each config is benchmarked (prevents accumulation across runs).
+    </ParamField>
+    <ParamField path="restore_value" type="list[str]">
+      Names of tensors whose values are saved before and restored after each benchmarked config.
+    </ParamField>
+    <ParamField path="pre_hook" type="Callable">
+      Called before each kernel invocation during autotuning. Signature: `(kwargs, reset_only=False)`.
+    </ParamField>
+    <ParamField path="post_hook" type="Callable">
+      Called after each kernel invocation during autotuning. Signature: `(kwargs, exception)`.
+    </ParamField>
+    <ParamField path="do_bench" type="Callable">
+      Custom benchmarking function with signature `(fn, quantiles) -> timing`. Defaults to the active driver's benchmarker.
+    </ParamField>
+    <ParamField path="cache_results" type="bool">
+      Persist autotune timings to disk so they survive process restarts. Defaults to `False`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+### Example with multiple configs
+
+```python
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 128}, num_warps=8, num_stages=4),
+        triton.Config({"BLOCK_M": 64,  "BLOCK_N": 256}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_M": 256, "BLOCK_N": 64},  num_warps=4, num_stages=3),
+    ],
+    key=["M", "N", "K"],
+    reset_to_zero=["output_ptr"],
+)
+@triton.jit
+def matmul_kernel(
+    a_ptr, b_ptr, output_ptr,
+    M, N, K,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    ...
+```
+
+---
+
+## `triton.Config`
+
+Represents one candidate configuration for the autotuner. Each `Config` bundles kernel meta-parameters (tile sizes, etc.) together with hardware-level launch options.
+
+```python
+triton.Config(kwargs, num_warps=4, num_stages=3, num_ctas=1, maxnreg=None, pre_hook=None)
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="kwargs" type="dict[str, Any]" required>
+      Dictionary of meta-parameters forwarded to the kernel as keyword arguments (e.g., `{"BLOCK_SIZE": 128}`).
+    </ParamField>
+    <ParamField path="num_warps" type="int">
+      Number of warps per program instance. Each warp is 32 threads, so `num_warps=8` gives 256 threads per block. Default: `4`.
+    </ParamField>
+    <ParamField path="num_stages" type="int">
+      Software pipeline depth. Higher values improve instruction-level parallelism on SM80+ GPUs at the cost of shared memory. Default: `3`.
+    </ParamField>
+    <ParamField path="num_ctas" type="int">
+      Number of cooperative thread arrays (blocks) in a block cluster. Requires SM90+. Default: `1`.
+    </ParamField>
+    <ParamField path="maxnreg" type="int | None">
+      Maximum number of registers per thread. Maps to the PTX `.maxnreg` directive. `None` means no limit.
+    </ParamField>
+    <ParamField path="pre_hook" type="Callable | None">
+      Optional callable invoked before each autotuning run of this specific config.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `@triton.heuristics`
+
+Computes kernel meta-parameters from input arguments without benchmarking. Useful when the optimal value can be derived analytically (e.g., the next power of two larger than a dimension).
+
+```python
+@triton.heuristics(values={"BLOCK_SIZE": lambda args: triton.next_power_of_2(args["n"])})
+@triton.jit
+def kernel(x_ptr, n, BLOCK_SIZE: tl.constexpr):
+    ...
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="values" type="dict[str, Callable[[dict], Any]]" required>
+      Maps each meta-parameter name to a callable that receives the full dict of named kernel arguments and returns the parameter value.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## `triton.compile`
+
+Compiles a kernel ahead-of-time (AOT) without needing to run it. Returns a compiled kernel object that can be serialized or cached.
+
+```python
+triton.compile(fn, signature, device=None, constants=None, options=None, ...)
+```
+
+<AccordionGroup>
+  <Accordion title="Parameters">
+    <ParamField path="fn" type="JITFunction" required>
+      A `@triton.jit`-decorated function to compile.
+    </ParamField>
+    <ParamField path="signature" type="dict[str, str]">
+      Maps argument names to their type strings (e.g., `{"x_ptr": "*fp32", "N": "i32"}`).
+    </ParamField>
+    <ParamField path="device" type="int | None">
+      CUDA device ordinal. Defaults to the current device.
+    </ParamField>
+    <ParamField path="constants" type="dict[str, Any]">
+      Values for `constexpr` arguments known at compile time.
+    </ParamField>
+    <ParamField path="options" type="dict">
+      Backend-specific compilation options such as `num_warps` and `num_stages`.
+    </ParamField>
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Utility functions
+
+### `triton.cdiv`
+
+```python
+triton.cdiv(x: int, y: int) -> int
+```
+
+Returns `⌈x / y⌉` — ceiling division. The most common use is computing a 1D grid size from a problem dimension and tile size.
+
+```python
+grid = (triton.cdiv(N, BLOCK_SIZE),)
+```
+
+### `triton.next_power_of_2`
+
+```python
+triton.next_power_of_2(n: int) -> int
+```
+
+Returns the smallest power of two that is greater than or equal to `n`. Useful for computing `constexpr` tile sizes from runtime dimensions in `@triton.heuristics`.
+
+```python
+@triton.heuristics({"BLOCK": lambda args: triton.next_power_of_2(args["n"])})
+@triton.jit
+def kernel(ptr, n, BLOCK: tl.constexpr):
+    ...
+```
+
+---
+
+## `triton.runtime.driver.active`
+
+The active backend driver. Provides access to device properties and the raw stream.
+
+```python
+device = triton.runtime.driver.active.get_current_device()
+stream  = triton.runtime.driver.active.get_current_stream(device)
+props   = triton.runtime.driver.active.utils.get_device_properties(device)
+# props["multiprocessor_count"], props["max_shared_mem"], etc.
+```
+
+<Note>
+The active driver is set automatically based on the hardware available. On NVIDIA GPUs the CUDA driver is used; on AMD GPUs the HIP driver is used.
+</Note>
+
+---
+
+## Complete example — vector addition
+
+```python
+import torch
+import triton
+import triton.language as tl
+
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_SIZE": 1024}, num_warps=4),
+        triton.Config({"BLOCK_SIZE": 2048}, num_warps=8),
+    ],
+    key=["n_elements"],
+)
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(out_ptr + offsets, x + y, mask=mask)
+
+
+def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    out = torch.empty_like(x)
+    n = x.numel()
+    grid = lambda args: (triton.cdiv(n, args["BLOCK_SIZE"]),)
+    add_kernel[grid](x, y, out, n)
+    return out
+
+
+x = torch.rand(1 << 20, device="cuda")
+y = torch.rand(1 << 20, device="cuda")
+result = add(x, y)
+```

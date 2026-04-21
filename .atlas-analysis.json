@@ -1,0 +1,109 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "Triton",
+  "projectDescription": "An open-source language and compiler for writing highly efficient custom GPU kernels for deep learning, providing Python-based productivity with near-CUDA performance.",
+  "theme": "aspen",
+  "primaryColor": "#23b4c4",
+  "lightColor": "#77d3d9",
+  "darkColor": null,
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "installation",
+              "quickstart"
+            ]
+          },
+          {
+            "group": "Tutorials",
+            "pages": [
+              "tutorials/vector-add",
+              "tutorials/fused-softmax",
+              "tutorials/matrix-multiplication",
+              "tutorials/flash-attention",
+              "tutorials/autotuning"
+            ]
+          },
+          {
+            "group": "Programming Guide",
+            "pages": [
+              "programming-guide/concepts",
+              "programming-guide/related-work",
+              "programming-guide/debugging"
+            ]
+          },
+          {
+            "group": "Backends & Deployment",
+            "pages": [
+              "backends/overview",
+              "backends/nvidia",
+              "backends/amd",
+              "backends/custom-backend"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Python API",
+            "pages": [
+              "api/triton",
+              "api/triton-language",
+              "api/triton-testing",
+              "api/triton-semantics"
+            ]
+          },
+          {
+            "group": "Compiler & Runtime",
+            "pages": [
+              "api/compiler",
+              "api/runtime",
+              "api/knobs"
+            ]
+          },
+          {
+            "group": "MLIR Dialects",
+            "pages": [
+              "api/dialects"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Python-based kernel authoring with @triton.jit decorator",
+    "Blocked SPMD programming model for tiled GPU computations",
+    "MLIR-based compiler backend with automatic optimization passes",
+    "Autotuning support via @triton.autotune decorator",
+    "Support for NVIDIA (Compute Capability 8.0+) and AMD (ROCm 6.2+) GPUs",
+    "Built-in interpreter mode for CPU-based debugging (TRITON_INTERPRET=1)",
+    "Rich standard library: tl.dot, tl.load, tl.store, tl.reduce, atomics",
+    "Experimental Gluon extension for advanced layout-aware programming"
+  ],
+  "publicApiSurface": [
+    "triton.jit",
+    "triton.autotune",
+    "triton.Config",
+    "triton.heuristics",
+    "triton.compile",
+    "triton.language.program_id",
+    "triton.language.arange",
+    "triton.language.load",
+    "triton.language.store",
+    "triton.language.dot",
+    "triton.language.reduce",
+    "triton.language.atomic_add",
+    "triton.language.make_block_ptr",
+    "triton.language.constexpr",
+    "triton.testing.do_bench",
+    "triton.testing.perf_report"
+  ]
+}

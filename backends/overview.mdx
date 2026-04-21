@@ -1,0 +1,145 @@
+---
+title: "Triton Backends & Deployment Architecture Overview"
+description: "Learn how Triton discovers and selects GPU backends at runtime, and how the compilation pipeline transforms Python kernels into device binaries."
+---
+
+Triton compiles Python kernel functions into efficient GPU binaries through a multi-stage IR pipeline. The compiler is intentionally backend-agnostic: hardware-specific concerns are isolated in pluggable backend modules, making it straightforward to target different GPU architectures or add entirely new ones. Two backends ship with Triton today — NVIDIA (CUDA/PTX) and AMD (ROCm/HIP) — and the entry-point system lets you register out-of-tree backends without forking the project.
+
+## Compilation pipeline
+
+Every Triton kernel passes through a shared sequence of IR transformations before it reaches device-specific code generation. The diagram below shows the canonical path for the built-in backends.
+
+```
+Python kernel source
+        │
+        ▼
+  Triton IR (ttir)          — canonicalize, combine, CSE, loop unroll
+        │
+        ▼
+  Triton GPU IR (ttgir)     — layout assignment, matmul acceleration,
+        │                     pipelining, warp specialization
+        ▼
+  LLVM IR (llir)            — dialect lowering, extern lib linking, O3
+        │
+        ├─── NVIDIA ──► PTX  ──► cubin  (ptxas)
+        │
+        └─── AMD    ──► AMDGCN ──► hsaco (assembler + linker)
+```
+
+The stage dictionary is built by `BaseBackend.add_stages` and executed sequentially. Each stage receives the output of the previous one along with a shared `metadata` dict that backends use to communicate values such as `shared` memory size and kernel `name`.
+
+## Built-in backends
+
+<CardGroup cols={2}>
+  <Card title="NVIDIA (CUDA/PTX)" icon="microchip" href="/backends/nvidia">
+    Targets Compute Capability 8.0+ (Ampere, Hopper, Blackwell). Generates PTX
+    via LLVM then assembles to cubin with `ptxas`. Automatic tensor-core
+    selection for `tl.dot`.
+  </Card>
+  <Card title="AMD (ROCm/HIP)" icon="microchip" href="/backends/amd">
+    Targets ROCm 6.2+ GFX architectures. Generates AMDGCN assembly and links
+    an HSACO shared object. Includes ASAN support via the `+xnack` target
+    feature.
+  </Card>
+</CardGroup>
+
+## Backend discovery
+
+At import time, `triton.backends` calls `_discover_backends()` in `python/triton/backends/__init__.py`. Each backend is a Python package that exports exactly one concrete subclass of `BaseBackend` (in `compiler.py`) and one concrete subclass of `DriverBase` (in `driver.py`).
+
+There are two discovery mechanisms:
+
+<Tabs>
+  <Tab title="Entry points (default)">
+    The default path uses Python packaging entry points. Third-party backends
+    declare themselves under the `triton.backends` group in their
+    `pyproject.toml`:
+
+    ```toml
+    [project.entry-points."triton.backends"]
+    my_backend = "my_triton_backend"
+    ```
+
+    Triton then imports `my_triton_backend.compiler` and
+    `my_triton_backend.driver` and registers the discovered classes.
+  </Tab>
+  <Tab title="In-tree only (fast path)">
+    Set `TRITON_BACKENDS_IN_TREE=1` to skip entry-point enumeration and load
+    only the backends that live under `triton/backends/`. This is useful in
+    CI or constrained environments where entry-point scanning is slow.
+
+    ```bash
+    export TRITON_BACKENDS_IN_TREE=1
+    ```
+  </Tab>
+</Tabs>
+
+## Active driver selection
+
+`triton.runtime.driver` exposes a `DriverConfig` object. On first access, `driver.active` calls `_create_driver()`, which selects a backend in the following order:
+
+<Steps>
+  <Step title="Check TRITON_DEFAULT_BACKEND">
+    If the environment variable is set, Triton looks up the named backend,
+    verifies it is active (hardware present and accessible), and instantiates
+    its driver.
+
+    ```bash
+    export TRITON_DEFAULT_BACKEND=cuda
+    ```
+  </Step>
+  <Step title="Auto-detect">
+    Triton calls `DriverBase.is_active()` on every registered backend. Exactly
+    one backend must be active; if zero or more than one are active, Triton
+    raises a `RuntimeError`. This ensures deterministic behaviour on machines
+    with multiple GPU vendors.
+  </Step>
+  <Step title="Instantiate and cache">
+    The winning driver class is instantiated and cached as `driver.active`.
+    Subsequent accesses return the cached instance. You can override it
+    programmatically with `driver.set_active(my_driver_instance)` and restore
+    the default with `driver.reset_active()`.
+  </Step>
+</Steps>
+
+<Note>
+  On a machine with both CUDA and ROCm installed you must set
+  `TRITON_DEFAULT_BACKEND` explicitly, because both drivers will report
+  themselves as active and auto-detection will fail.
+</Note>
+
+## Key environment variables
+
+| Variable | Description |
+|---|---|
+| `TRITON_DEFAULT_BACKEND` | Force a specific backend by name (`cuda`, `hip`, etc.) |
+| `TRITON_BACKENDS_IN_TREE` | Skip entry-point discovery; load only in-tree backends |
+| `MLIR_ENABLE_DUMP` | Dump MLIR IR before every pass (or a specific kernel name) |
+| `TRITON_KERNEL_DUMP` | Dump IR from each compilation stage plus the final binary |
+| `TRITON_DUMP_DIR` | Directory for `TRITON_KERNEL_DUMP` output |
+| `TRITON_ALWAYS_COMPILE` | Force recompilation, bypassing the disk cache |
+| `TRITON_INTERPRET` | Run kernels through the Python interpreter instead of GPU |
+
+## Backend interface summary
+
+Every backend implements two abstract base classes:
+
+**`BaseBackend`** (`python/triton/backends/compiler.py`)
+
+| Method | Purpose |
+|---|---|
+| `supports_target(target)` | Return `True` if this backend handles the given `GPUTarget` |
+| `parse_options(opts)` | Validate and convert a raw options dict into a frozen dataclass |
+| `add_stages(stages, options, language)` | Populate the ordered stages dict with compilation functions |
+| `load_dialects(context)` | Register MLIR dialects needed by this backend |
+| `get_module_map()` | Map abstract module names to backend-specific implementations |
+| `hash()` | Return a cache key that encodes the backend version |
+
+**`DriverBase`** (`python/triton/backends/driver.py`)
+
+| Method | Purpose |
+|---|---|
+| `is_active()` | Return `True` when the required hardware/runtime is available |
+| `get_current_target()` | Return a `GPUTarget` for the currently active device |
+| `map_python_to_cpp_type(ty)` | Convert a Triton type string to its C++ equivalent |
+| `get_benchmarker()` | Return the default benchmarking callable |

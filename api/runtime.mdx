@@ -1,0 +1,284 @@
+---
+title: "Triton Runtime API: JIT, Driver & Caching"
+description: "Reference for triton.runtime — JITFunction, autotune, driver.active, TensorWrapper, cache layout, and exception types for GPU kernel execution."
+---
+
+The `triton.runtime` module is the execution layer that sits between your Python code and the compiled GPU kernel. It manages JIT compilation, argument specialization, kernel caching, autotuning, and the active hardware driver. Most users interact with this layer indirectly through `@triton.jit` and `@triton.autotune`, but the underlying classes are also useful for tooling and advanced launch patterns.
+
+---
+
+## `JITFunction`
+
+`JITFunction` is the class that backs every `@triton.jit`-decorated function. It performs lazy, per-specialization compilation and caches compiled kernels keyed by argument types and values.
+
+```python
+import triton
+import triton.language as tl
+
+@triton.jit
+def my_kernel(x_ptr, n, BLOCK: tl.constexpr):
+    ...
+
+# my_kernel is a JITFunction instance
+print(type(my_kernel))  # <class 'triton.runtime.jit.JITFunction'>
+```
+
+### `run(*args, grid, warmup=False, **kwargs)`
+
+Compiles (if necessary) and launches the kernel. The `grid` argument is required.
+
+```python
+my_kernel.run(x, n, grid=(triton.cdiv(n, 1024),), warmup=False, BLOCK=1024)
+```
+
+<ParamField path="grid" type="tuple | Callable" required>
+  A 1-3 element tuple of integers, or a callable that receives the keyword
+  arguments dict and returns a tuple.
+</ParamField>
+
+<ParamField path="warmup" type="bool">
+  When `True`, compile and cache the kernel but do not launch it. Useful for
+  pre-warming the cache before benchmarking. Default `False`.
+</ParamField>
+
+### Grid subscript syntax
+
+The standard launch syntax — `fn[grid](*args, **kwargs)` — is syntactic sugar over `run`:
+
+```python
+grid = lambda meta: (triton.cdiv(n, meta["BLOCK"]),)
+my_kernel[grid](x, n, BLOCK=1024)
+```
+
+### Specialization
+
+Triton automatically specializes kernels on argument values to generate
+efficient code. By default every non-`constexpr` argument triggers
+specialization. Use `do_not_specialize` to suppress it for arguments whose
+value should not affect the generated code:
+
+```python
+@triton.jit(do_not_specialize=["seed"])
+def stochastic_kernel(x_ptr, seed, n, BLOCK: tl.constexpr):
+    ...
+```
+
+<Tip>
+`do_not_specialize` reduces recompilation for scalar arguments (e.g. random
+seeds, iteration counters) that vary frequently but don't change the kernel
+structure.
+</Tip>
+
+### Kernel caching
+
+Compiled kernels are cached in two layers:
+
+1. **In-process dict** — keyed by `(device, specialization_tuple)`. Zero overhead on subsequent launches with the same arguments.
+2. **Disk cache** — stored under `~/.triton/cache/<hash>/` (configurable via `TRITON_HOME` / `TRITON_CACHE_DIR`). Survives process restarts.
+
+Set `TRITON_ALWAYS_COMPILE=1` to bypass the disk cache and force recompilation.
+
+---
+
+## `KernelInterface`
+
+`KernelInterface` is the abstract base class for both `JITFunction` and `Autotuner`. It defines the `warmup`, `run`, and `__getitem__` interface.
+
+```python
+from triton.runtime import KernelInterface
+
+def launch(kernel: KernelInterface, *args, n):
+    kernel[lambda _: (triton.cdiv(n, 256),)](*args, BLOCK=256)
+```
+
+---
+
+## `autotune`, `Config`, and `heuristics`
+
+These are documented in full on the [triton language reference](/api/triton) page. A brief summary:
+
+- **`@triton.autotune(configs, key)`** — wraps a `JITFunction` in an `Autotuner` that benchmarks all `Config` instances and caches the winner.
+- **`Config(kwargs, num_warps, num_stages, num_ctas)`** — a single tuning configuration.
+- **`@triton.heuristics(values)`** — derives `constexpr` values from runtime arguments without exhaustive search.
+
+```python
+@triton.autotune(
+    configs=[
+        triton.Config({"BLOCK_M": 128, "BLOCK_N": 64}, num_warps=4, num_stages=3),
+        triton.Config({"BLOCK_M": 64,  "BLOCK_N": 128}, num_warps=8, num_stages=2),
+    ],
+    key=["M", "N", "K"],
+)
+@triton.jit
+def matmul_kernel(a_ptr, b_ptr, c_ptr, M, N, K,
+                  BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    ...
+```
+
+Set `TRITON_PRINT_AUTOTUNING=1` to print the winning config and benchmark time after each tuning run.
+
+---
+
+## `driver.active`
+
+`driver.active` is the active backend driver instance. Triton auto-detects the backend (CUDA or ROCm) at import time, but you can override it with `TRITON_DEFAULT_BACKEND`.
+
+```python
+from triton.runtime import driver
+
+d = driver.active
+print(d)  # e.g. <CudaDriver>
+```
+
+### `driver.active.get_current_device()`
+
+Returns the integer device index currently active on the calling thread.
+
+```python
+device = driver.active.get_current_device()  # e.g. 0
+```
+
+### `driver.active.get_current_target()`
+
+Returns a `GPUTarget(backend, arch, warp_size)` for the current device.
+
+```python
+from triton.backends.compiler import GPUTarget
+target = driver.active.get_current_target()
+print(target.arch)       # e.g. 90 for H100
+print(target.warp_size)  # 32 for NVIDIA
+```
+
+### `driver.active.utils.get_device_properties(device_id)`
+
+Returns a dict of hardware properties for the given device:
+
+```python
+props = driver.active.utils.get_device_properties(0)
+# {
+#   "max_shared_mem":        232448,
+#   "multiprocessor_count":  132,
+#   "sm_clock_rate":         1980,
+#   "mem_clock_rate":        2619,
+#   "mem_bus_width":         5120,
+# }
+num_sm      = props["multiprocessor_count"]
+max_shmem   = props["max_shared_mem"]
+```
+
+### Overriding the active driver
+
+```python
+from triton.runtime import driver
+from triton.backends import backends
+
+cuda_driver = backends["cuda"].driver()
+driver.set_active(cuda_driver)
+# ... do work ...
+driver.reset_active()   # restore the default
+```
+
+---
+
+## `TensorWrapper` and `reinterpret`
+
+`TensorWrapper` reinterprets a tensor's element dtype without copying data. This is useful for passing bf16 or custom float8 tensors to kernels that expect a different pointer type.
+
+```python
+from triton.runtime import reinterpret
+import triton.language as tl
+import torch
+
+bf16_tensor = torch.randn(1024, dtype=torch.bfloat16, device="cuda")
+# Reinterpret as raw int16 data — no copy
+int16_view = reinterpret(bf16_tensor, tl.int16)
+```
+
+`reinterpret` returns a `TensorWrapper` whose `.data_ptr()` points to the same
+memory. The wrapper is accepted anywhere Triton expects a tensor pointer.
+
+---
+
+## `RemoteCacheBackend` and `RedisRemoteCacheBackend`
+
+For distributed training scenarios, Triton supports a pluggable remote cache backend so multiple workers share compiled kernels without each one compiling independently.
+
+```python
+# Enable Redis-backed remote cache
+import os
+os.environ["TRITON_CACHE_MANAGER"] = "triton.runtime.cache:RemoteCacheManager"
+os.environ["TRITON_REMOTE_CACHE_BACKEND"] = "triton.runtime.cache:RedisRemoteCacheBackend"
+os.environ["TRITON_REDIS_HOST"] = "redis.internal"
+os.environ["TRITON_REDIS_PORT"] = "6379"
+```
+
+To implement a custom backend, subclass `RemoteCacheBackend` and implement `get` and `put`:
+
+```python
+from triton.runtime import RemoteCacheBackend
+
+class MyBackend(RemoteCacheBackend):
+    def get(self, filenames):
+        ...  # return {filename: bytes}
+    def put(self, filename, data):
+        ...  # store bytes
+```
+
+---
+
+## Cache layout
+
+Triton stores compiled artifacts under:
+
+```
+~/.triton/
+├── cache/     # compiled kernels  (TRITON_CACHE_DIR)
+├── dump/      # IR dumps          (TRITON_DUMP_DIR, requires TRITON_KERNEL_DUMP=1)
+└── override/  # override files    (TRITON_OVERRIDE_DIR, requires TRITON_KERNEL_OVERRIDE=1)
+```
+
+Set `TRITON_HOME` to relocate the entire `.triton/` tree:
+
+```bash
+export TRITON_HOME=/shared/triton
+```
+
+Each compiled kernel lives in a subdirectory whose name is a base32-encoded SHA-256 hash of the full cache key (Triton version + source hash + backend hash + options hash + env vars).
+
+<Note>
+If `MLIR_ENABLE_DUMP=1` produces no output, the kernel was served from cache.
+Clear the cache with `rm -rf ~/.triton/cache/*` and re-run.
+</Note>
+
+---
+
+## Exception types
+
+### `OutOfResources`
+
+Raised when a compiled kernel requires more shared memory or threads than the
+device supports.
+
+```python
+from triton.runtime import OutOfResources
+
+try:
+    my_kernel[grid](x, n, BLOCK=4096)
+except OutOfResources as e:
+    print(e)  # "out of resource: shared memory, Required: 98304, Hardware limit: 49152"
+```
+
+### `InterpreterError`
+
+Raised by the software interpreter (`TRITON_INTERPRET=1`) when a kernel
+operation is invalid.
+
+```python
+from triton.runtime import InterpreterError
+```
+
+<Tip>
+Run kernels under the interpreter with `TRITON_INTERPRET=1` to step through
+them with `pdb` — no GPU required. Insert `import pdb; pdb.set_trace()` inside
+your kernel source.
+</Tip>

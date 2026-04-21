@@ -1,0 +1,211 @@
+---
+title: "Fused Softmax: Faster Row-Wise Normalization"
+description: "Learn how to write a fused softmax kernel in Triton that cuts memory traffic by 4x, loads each row into SRAM once, and beats PyTorch's native implementation."
+---
+
+Softmax is ubiquitous in deep learning—it appears at the output of classifiers, inside every attention layer, and in many other normalization contexts. A naive implementation written in PyTorch applies multiple separate element-wise operations, each of which reads the entire matrix from DRAM and writes it back. Fusing all of those passes into a single kernel dramatically reduces memory traffic and, for matrices whose rows fit in SRAM, pushes throughput to near the hardware limit.
+
+## Why fusion matters
+
+For an input matrix `X ∈ ℝ^(M×N)`, the naive PyTorch implementation performs these steps separately:
+
+```python naive_softmax.py
+def naive_softmax(x):
+    # read MN elements; write M elements
+    x_max = x.max(dim=1)[0]
+    # read MN + M elements; write MN elements
+    z = x - x_max[:, None]
+    # read MN elements; write MN elements
+    numerator = torch.exp(z)
+    # read MN elements; write M elements
+    denominator = numerator.sum(dim=1)
+    # read MN + M elements; write MN elements
+    ret = numerator / denominator[:, None]
+    # Total: read 5MN + 2M; write 3MN + 2M
+    return ret
+```
+
+That is **5MN + 2M reads and 3MN + 2M writes**. A fused kernel that loads each row once and keeps everything in registers reads and writes only **MN** elements—a theoretical 4× speedup.
+
+<Note>
+  `torch.jit.script` can fuse some element-wise chains automatically, but as the benchmark at the end of this page shows, it still cannot match a hand-written Triton kernel for this workload.
+</Note>
+
+## The fused kernel
+
+Each Triton program handles one or more rows of the input matrix. The entire row is loaded into SRAM in a single `tl.load`, the reduction (`max`, `sum`) runs in registers, and the result is stored back in a single `tl.store`.
+
+```python softmax_kernel.py
+import torch
+import triton
+import triton.language as tl
+from triton.runtime import driver
+
+DEVICE = triton.runtime.driver.active.get_active_torch_device()
+
+
+@triton.jit
+def softmax_kernel(output_ptr, input_ptr,
+                   input_row_stride, output_row_stride,
+                   n_rows, n_cols,
+                   BLOCK_SIZE: tl.constexpr,
+                   num_stages: tl.constexpr):
+    # Each program starts at a different row and strides through the matrix.
+    row_start = tl.program_id(0)
+    row_step = tl.num_programs(0)
+
+    for row_idx in tl.range(row_start, n_rows, row_step, num_stages=num_stages):
+        row_start_ptr = input_ptr + row_idx * input_row_stride
+        col_offsets = tl.arange(0, BLOCK_SIZE)
+        input_ptrs = row_start_ptr + col_offsets
+
+        # Mask out columns beyond n_cols; pad with -inf so they don't affect max.
+        mask = col_offsets < n_cols
+        row = tl.load(input_ptrs, mask=mask, other=-float('inf'))
+
+        # Subtract the row maximum for numerical stability.
+        row_minus_max = row - tl.max(row, axis=0)
+
+        # Exponentiation in Triton uses __expf (fast, approximate).
+        numerator = tl.exp(row_minus_max)
+        denominator = tl.sum(numerator, axis=0)
+        softmax_output = numerator / denominator
+
+        output_row_start_ptr = output_ptr + row_idx * output_row_stride
+        output_ptrs = output_row_start_ptr + col_offsets
+        tl.store(output_ptrs, softmax_output, mask=mask)
+```
+
+<Steps>
+  <Step title="Assign rows to programs">
+    `tl.program_id(0)` gives the row index for the first iteration. `tl.num_programs(0)` gives the total number of programs, so the stride-loop pattern lets a fixed number of programs cover arbitrarily many rows.
+  </Step>
+  <Step title="Load a row into SRAM">
+    `BLOCK_SIZE` is the next power of two ≥ `n_cols`. Columns past `n_cols` are masked and loaded as `-inf` so they are harmless to `tl.max`.
+  </Step>
+  <Step title="Compute numerically stable softmax">
+    Subtracting the row maximum before calling `tl.exp` avoids overflow. The shift cancels in the softmax formula, so the output is mathematically identical.
+  </Step>
+  <Step title="Store the result">
+    The same mask that guarded the load protects the store, so no out-of-bounds writes occur.
+  </Step>
+</Steps>
+
+## The Python wrapper
+
+The wrapper below queries hardware properties to estimate how many programs can run in parallel (occupancy), then launches that many persistent programs:
+
+```python softmax_wrapper.py
+properties = driver.active.utils.get_device_properties(DEVICE.index)
+NUM_SM = properties["multiprocessor_count"]
+NUM_REGS = properties["max_num_regs"]
+SIZE_SMEM = properties["max_shared_mem"]
+WARP_SIZE = properties["warpSize"]
+kernels = {}
+
+
+def softmax(x):
+    n_rows, n_cols = x.shape
+
+    # Round up to the next power of two so each row fits in one block.
+    BLOCK_SIZE = triton.next_power_of_2(n_cols)
+
+    num_warps = 8
+    num_stages = 4 if SIZE_SMEM > 200000 else 2
+
+    y = torch.empty_like(x)
+
+    # Warmup the kernel to measure register usage.
+    kernel = softmax_kernel.warmup(
+        y, x, x.stride(0), y.stride(0), n_rows, n_cols,
+        BLOCK_SIZE=BLOCK_SIZE, num_stages=num_stages, num_warps=num_warps,
+        grid=(1,),
+    )
+    kernel._init_handles()
+    n_regs = kernel.n_regs
+    size_smem = kernel.metadata.shared
+
+    # Compute occupancy: how many warps fit simultaneously on each SM.
+    occupancy = NUM_REGS // (n_regs * WARP_SIZE * num_warps)
+    occupancy = min(occupancy, SIZE_SMEM // size_smem)
+    num_programs = min(NUM_SM * occupancy, n_rows)
+
+    kernel[(num_programs, 1, 1)](
+        y, x, x.stride(0), y.stride(0), n_rows, n_cols, BLOCK_SIZE, num_stages,
+    )
+    return y
+```
+
+<Tip>
+  `softmax_kernel.warmup(...)` compiles the kernel without running it and returns metadata including register count (`n_regs`) and shared memory usage. This lets you compute realistic occupancy before choosing the grid size.
+</Tip>
+
+## Validation
+
+```python validate.py
+torch.manual_seed(0)
+x = torch.randn(1823, 781, device=DEVICE)
+y_triton = softmax(x)
+y_torch = torch.softmax(x, axis=1)
+assert torch.allclose(y_triton, y_torch), (y_triton, y_torch)
+print("Results match!")
+```
+
+The irregular shape (1823 × 781) is deliberate: it exercises the padding and masking path where `n_cols` is not a power of two.
+
+## Benchmark
+
+```python benchmark.py
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=['N'],
+        x_vals=[128 * i for i in range(2, 100)],
+        line_arg='provider',
+        line_vals=['triton', 'torch', 'naive_softmax'],
+        line_names=["Triton", "Torch", "Naive Softmax"],
+        styles=[('blue', '-'), ('green', '-'), ('red', '-')],
+        ylabel="GB/s",
+        plot_name="softmax-performance",
+        args={'M': 4096},
+    ))
+def benchmark(M, N, provider):
+    x = torch.randn(M, N, device=DEVICE, dtype=torch.float32)
+    if provider == 'torch':
+        ms = triton.testing.do_bench(lambda: torch.softmax(x, axis=-1))
+    if provider == 'triton':
+        ms = triton.testing.do_bench(lambda: softmax(x))
+    if provider == 'naive_softmax':
+        ms = triton.testing.do_bench(lambda: naive_softmax(x))
+    gbps = lambda ms: 2 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)
+    return gbps(ms)
+
+
+benchmark.run(show_plots=True, print_data=True)
+```
+
+The bandwidth formula uses `2 × numel × element_size` for one read and one write pass. Typical results on an A100:
+
+- **Naive softmax**: ~0.5× peak bandwidth (many separate passes)
+- **`torch.softmax`**: ~1× (well-optimized, but still general-purpose)
+- **Triton fused**: ~4× faster than naive; competitive with or faster than `torch.softmax` for wide rows
+
+<Warning>
+  This kernel assumes each row fits in a single block of SRAM. For matrices with very long rows (larger than the device's shared memory allows), a multi-pass approach or a different tile strategy is needed.
+</Warning>
+
+## Design summary
+
+<CardGroup cols={2}>
+  <Card title="Single-pass fusion" icon="layers">
+    All five logical passes of naive softmax are collapsed into one kernel. DRAM traffic drops from 8MN + 4M to 2MN.
+  </Card>
+  <Card title="Numerical stability" icon="shield-check">
+    Subtracting the row maximum before `exp` prevents overflow for any finite input, at no extra cost.
+  </Card>
+  <Card title="Persistent programs" icon="server">
+    The occupancy-aware launch creates exactly as many programs as the GPU can schedule simultaneously, avoiding both under-utilization and scheduling overhead.
+  </Card>
+  <Card title="Power-of-two padding" icon="brackets-curly">
+    `triton.next_power_of_2` rounds `n_cols` up so that `tl.arange` produces a fixed-size block. Masking handles the padding transparently.
+  </Card>
+</CardGroup>

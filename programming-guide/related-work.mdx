@@ -1,0 +1,101 @@
+---
+title: "Triton vs. CUDA, Polyhedral, and Scheduling Compilers"
+description: "How Triton compares to CUDA, polyhedral compilers like Tiramisu, and scheduling languages like TVM — and why it achieves near-cuBLAS performance."
+---
+
+GPU kernel development has historically sat at one of two extremes: write CUDA for maximum control and performance, or use a high-level compiler framework and accept a performance gap. Triton occupies the space between them. It is more productive than CUDA because you think in tiles rather than threads, and it is more flexible and often faster than existing compiler frameworks because it is not constrained by affine iteration domains or the separation of algorithm from schedule. This page describes the landscape in detail and explains where Triton fits.
+
+## The original publication
+
+Triton's core ideas are described in:
+
+> **Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations**
+> Philippe Tillet, H.T. Kung, David Cox — MAPL 2019
+
+The paper introduces the blocked SPMD programming model and the block-level data-flow analysis that makes automatic optimization of tile-based kernels practical.
+
+## Polyhedral compilation
+
+Traditional compilers represent control flow with conditional branches, which makes it hard to statically analyze runtime behavior such as cache misses. Polyhedral compilers solve this by restricting programs to **Static Control Parts** (SCoPs): loop nests where bounds and array subscripts are affine functions of loop indices. With this restriction, every iteration domain forms a polyhedron, and legal schedules can be enumerated and transformed algebraically.
+
+Systems in this family include Tiramisu, Tensor Comprehensions, Diesel, and the Affine dialect in MLIR.
+
+<AccordionGroup>
+  <Accordion title="Advantages of polyhedral compilers">
+    Programs that fit the polyhedral model can be aggressively transformed. The compiler can apply tiling, loop fusion, interchange, and parallelization automatically, and can verify that each transformation preserves program semantics. These systems are also fully automatic — the programmer writes C-like source code and the compiler handles optimization. Polyhedral approaches have achieved performance comparable to state-of-the-art GPU libraries for dense matrix multiplication.
+  </Accordion>
+
+  <Accordion title="Limitations of polyhedral compilers">
+    Two fundamental limitations have prevented polyhedral frameworks from becoming universal code generators for neural networks.
+
+    First, the space of legal schedule transformations grows with the number of statements and the size of their iteration domains. Verifying legality requires solving integer linear programs, which is computationally expensive. Hardware properties (cache sizes, SM counts) and input shapes must also be incorporated, leading to costly auto-tuning procedures.
+
+    Second, SCoPs require affine loop bounds — a constraint that only holds for regular, dense computations. Sparse neural networks, whose iteration spaces are data-dependent, fall entirely outside the polyhedral model. This is increasingly problematic as sparse and structured-sparse architectures grow in importance.
+  </Accordion>
+</AccordionGroup>
+
+Triton's block-level data-flow analysis makes no affine constraint on loop bounds. A Triton kernel can iterate over irregular, data-dependent tile structures and the compiler still applies locality and parallelism optimizations within each tile.
+
+## Scheduling languages
+
+Scheduling languages like Halide and TVM enforce a clean separation between the *algorithm* (what to compute) and the *schedule* (how to compute it). The algorithm is written once in a pure functional style; the schedule is written separately and specifies tiling, vectorization, parallelization, and memory staging. The two combine to produce efficient code.
+
+```python
+# algorithm
+matmul(x, y) += A(k, y) * B(x, k)
+
+# schedule (separate)
+matmul.vectorize(x, 8)
+matmul.update(0) \
+    .split(x, x, xi, block_size) \
+    .split(y, y, yi, block_size) \
+    .reorder(xi, yi, k, x, y) \
+    .parallel(y).vectorize(xi)
+```
+
+<AccordionGroup>
+  <Accordion title="Advantages of scheduling languages">
+    Algorithm and schedule are independently maintainable. A single algorithm definition can be compiled to CPU, GPU, or specialized hardware by swapping the schedule. Auto-scheduling mechanisms (e.g., Halide's auto-scheduler, TVM's Ansor) can search the schedule space automatically. TVM in particular supports a wide range of hardware targets with good out-of-the-box performance.
+  </Accordion>
+
+  <Accordion title="Limitations of scheduling languages">
+    Existing scheduling language systems tend to be noticeably slower than Triton on modern hardware — particularly on tensor-core-capable GPUs like NVIDIA V100 and A100 — for equivalent tile sizes. More fundamentally, scheduling languages generate loops whose bounds and increments cannot depend on surrounding loop indices without imposing severe constraints on the schedule space. This makes sparse computations difficult or impossible to express cleanly, since sparse iteration spaces are inherently irregular.
+
+    Triton's block-structured iteration spaces allow loop bounds to depend on data at runtime, supporting block-sparse attention, sparse convolutions, and other irregular operations without special-casing.
+  </Accordion>
+</AccordionGroup>
+
+## Comparison summary
+
+<CardGroup cols={3}>
+  <Card title="CUDA" icon="microchip">
+    Maximum control and performance, but requires manual management of shared memory, synchronization, thread indices, and hardware intrinsics. Extremely verbose. Performance is hardware-specific and not portable without significant effort.
+  </Card>
+
+  <Card title="Polyhedral compilers" icon="function">
+    Fully automatic for dense, affine computations. Cannot handle data-dependent or irregular iteration spaces. Expensive auto-tuning. Best suited to dense linear algebra on well-characterized hardware.
+  </Card>
+
+  <Card title="Scheduling languages (Halide/TVM)" icon="sliders">
+    Clean algorithm/schedule separation. Wide hardware support. Slower than Triton on tensor-core hardware. Irregular iteration spaces require workarounds or are unsupported.
+  </Card>
+</CardGroup>
+
+<Card title="Triton" icon="bolt">
+  Blocked SPMD model: programs operate on tiles, threads are implicit. Block-level data-flow analysis automates coalescing, vectorization, shared memory, and tensor core selection. Achieves near-cuBLAS performance on dense GEMM. Supports irregular iteration spaces for sparse operations. More productive than CUDA; more flexible and faster than polyhedral/scheduling frameworks for neural network workloads.
+</Card>
+
+## Why near-cuBLAS performance is achievable
+
+Handwritten CUDA libraries like cuBLAS achieve their performance through:
+
+1. Careful selection of tile sizes that match the cache and register file
+2. Pipelined loads from global to shared memory using asynchronous copies
+3. Thread and warp-level layouts that match tensor core requirements
+4. Swizzled output tile ordering that maximizes L2 cache reuse across SMs
+
+Triton's compiler performs all of these automatically, guided by the tile sizes you provide (typically via autotuning). The programmer specifies the tile dimensions; the compiler handles every detail of how those tiles map onto hardware. This division of labor — high-level tile structure from the programmer, low-level optimization from the compiler — is what allows Triton to close most of the performance gap with hand-tuned library code.
+
+<Tip>
+  When comparing Triton to cuBLAS, the gap is typically a few percent on well-tuned tile sizes. For custom operations (fused attention, custom normalizations, sparse kernels), Triton often outperforms what is achievable with cuBLAS primitives because it eliminates intermediate memory traffic.
+</Tip>

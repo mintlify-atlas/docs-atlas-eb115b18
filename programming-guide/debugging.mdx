@@ -1,0 +1,265 @@
+---
+title: "Debugging Triton Kernels: Interpreter, Tools and Env Vars"
+description: "Use the Triton interpreter, debug ops, and environment variables to diagnose correctness and performance issues in GPU kernels without leaving Python."
+---
+
+Debugging GPU kernels is notoriously difficult: you cannot attach a debugger to code running on the GPU, print statements require special infrastructure, and memory errors may silently corrupt results. Triton provides several mechanisms that make this substantially easier — most notably an interpreter that runs your kernel on the CPU, where standard Python debugging tools work without modification.
+
+## Built-in debugging operations
+
+Triton includes four built-in operators for inspecting kernel behavior at compile time and runtime.
+
+| Operator | When it runs | Controlled by |
+|---|---|---|
+| `tl.static_print` | Compile time | Always active |
+| `tl.static_assert` | Compile time | Always active |
+| `tl.device_print` | Runtime (on GPU) | Always active |
+| `tl.device_assert` | Runtime (on GPU) | `TRITON_DEBUG=1` |
+
+<Note>
+  `tl.device_assert` only executes when `TRITON_DEBUG=1` is set. The other three operators are always active regardless of this variable.
+</Note>
+
+Use `tl.static_print` and `tl.static_assert` to verify shapes, types, and constexpr values at compile time. Use `tl.device_print` to dump tensor values during execution — note that this adds significant overhead and should be removed before benchmarking.
+
+## The Triton interpreter
+
+The interpreter is the most powerful debugging tool available. When `TRITON_INTERPRET=1` is set, all Triton kernels bypass compilation entirely and run on the CPU using NumPy equivalents of every Triton operation. This means you can set Python breakpoints directly inside kernel code.
+
+```bash
+TRITON_INTERPRET=1 python my_kernel.py
+```
+
+The interpreter executes each program instance sequentially, making it straightforward to isolate which instance produces an incorrect result.
+
+### Printing intermediate values
+
+Inside the kernel, use the standard Python `print` function:
+
+```python
+@triton.jit
+def kernel(x_ptr, y_ptr, BLOCK_SIZE: tl.constexpr):
+    offs = tl.arange(0, BLOCK_SIZE)
+    x = tl.load(x_ptr + offs)
+    print(x)                          # print the full block tensor
+    print(x.handle.data[3])           # print a single element at index 3
+    tl.store(y_ptr + offs, x)
+```
+
+### Attaching pdb from the command line
+
+```bash
+TRITON_INTERPRET=1 pdb main.py
+b main.py:42   # set breakpoint at line 42 inside the kernel
+r
+```
+
+### Setting breakpoints inside the kernel
+
+```python
+import triton
+import triton.language as tl
+import pdb
+
+@triton.jit
+def kernel(x_ptr, y_ptr, BLOCK_SIZE: tl.constexpr):
+    pdb.set_trace()                   # drops into the debugger here
+    offs = tl.arange(0, BLOCK_SIZE)
+    x = tl.load(x_ptr + offs)
+    tl.store(y_ptr + offs, x)
+```
+
+### Interpreter limitations
+
+<Warning>
+  The interpreter does not support `bfloat16` operations. Convert tensors to `float32` with `tl.cast(tensor, tl.float32)` before operating on them when using the interpreter.
+</Warning>
+
+The interpreter also does not support indirect memory access patterns:
+
+```python
+# This will NOT work in interpreter mode
+ptr = tl.load(ptr)
+x = tl.load(ptr)
+```
+
+## Third-party GPU debugging tools
+
+For debugging directly on hardware:
+
+- **NVIDIA**: [`compute-sanitizer`](https://docs.nvidia.com/cuda/compute-sanitizer/index.html) checks for data races and memory access violations. Prepend it to your command: `compute-sanitizer python my_kernel.py`
+- **AMD**: The LLVM [AddressSanitizer for ROCm](https://rocm.docs.amd.com/projects/llvm-project/en/latest/conceptual/using-gpu-sanitizer.html) performs similar checks on AMD GPUs. Enable it with `TRITON_ENABLE_ASAN=1`.
+- **triton-viz**: The [`triton-viz`](https://github.com/Deep-Learning-Profiling-Tools/triton-viz) tool provides visual memory access analysis and works across GPU vendors.
+
+## Environment variables for compiler debugging
+
+The following variables let you inspect and control Triton's compilation pipeline. They are most useful when investigating performance issues, compiler bugs, or when modifying the compiler backend. See [`python/triton/knobs.py`](https://github.com/triton-lang/triton/blob/main/python/triton/knobs.py) for the full list of configuration knobs.
+
+<AccordionGroup>
+  <Accordion title="MLIR IR dumping">
+    **`MLIR_ENABLE_DUMP=1`** — Dumps the IR before every MLIR pass Triton runs, for all kernels.
+
+    **`MLIR_ENABLE_DUMP=kernelName`** — Dumps IR for a specific kernel only.
+
+    **`MLIR_DUMP_PATH`** — Specifies where `MLIR_ENABLE_DUMP` writes output. If unset, output goes to stderr.
+
+    ```bash
+    MLIR_ENABLE_DUMP=1 python my_kernel.py 2> mlir_dump.txt
+    MLIR_ENABLE_DUMP=matmul_kernel MLIR_DUMP_PATH=/tmp/ir python my_kernel.py
+    ```
+
+    <Note>
+      The Triton cache can interfere with IR dumps. If `MLIR_ENABLE_DUMP=1` produces no output, clear the cache first: `rm -r ~/.triton/cache/*`
+    </Note>
+  </Accordion>
+
+  <Accordion title="LLVM IR dumping">
+    **`LLVM_IR_ENABLE_DUMP=1`** — Dumps the IR before every pass run over the LLVM IR representation.
+
+    This is useful for understanding what happens after Triton's MLIR pipeline hands off to LLVM. To investigate a specific LLVM pass, use this variable to extract the IR at the right point, then run LLVM's `opt` standalone with `-debug-only=pass-name`.
+
+    ```bash
+    LLVM_IR_ENABLE_DUMP=1 python my_kernel.py 2> llvm_dump.txt
+    ```
+  </Accordion>
+
+  <Accordion title="LLVM debug output">
+    **`TRITON_ENABLE_LLVM_DEBUG=1`** — Passes `-debug` to LLVM, printing extensive debugging information to stdout. This output can be very noisy.
+
+    **`TRITON_LLVM_DEBUG_ONLY=<comma-separated>`** — Limits LLVM debug output to specific pass or component names. Equivalent to LLVM's `-debug-only` command-line option.
+
+    ```bash
+    TRITON_LLVM_DEBUG_ONLY="tritongpu-remove-layout-conversions" python my_kernel.py
+    TRITON_LLVM_DEBUG_ONLY="tritongpu-remove-layout-conversions,regalloc" python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="MLIR reproducers and diagnostics">
+    **`TRITON_REPRODUCER_PATH=<path>`** — Generates an MLIR reproducer file at `<path>` before each MLIR compiler stage. If a stage fails, the file will be the reproducer captured right before the failing pass. You can replay it with:
+
+    ```bash
+    TRITON_REPRODUCER_PATH=/tmp/reproducer.mlir python my_kernel.py
+    # Then, if a pass fails:
+    triton-opt /tmp/reproducer.mlir --run-reproducer
+    ```
+
+    **`MLIR_ENABLE_DIAGNOSTICS=<comma-separated>`** — Controls diagnostic emission in MLIR. Options: `warnings`, `remarks`, `stacktraces`, `operations`. By default, only errors are shown.
+
+    ```bash
+    MLIR_ENABLE_DIAGNOSTICS=remarks,operations python my_kernel.py
+    MLIR_ENABLE_DIAGNOSTICS=warnings,stacktraces python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="Kernel IR dump and override">
+    **`TRITON_KERNEL_DUMP=1`** — Enables dumping of IR from each compilation stage and the final PTX/AMDGCN.
+
+    **`TRITON_DUMP_DIR=<dir>`** — Specifies the directory to save dumped IR and PTX/AMDGCN when `TRITON_KERNEL_DUMP=1`.
+
+    **`TRITON_KERNEL_OVERRIDE=1`** — Enables overriding the compiled kernel with user-specified IR/PTX/AMDGCN at the beginning of each compilation stage.
+
+    **`TRITON_OVERRIDE_DIR=<dir>`** — Specifies the directory from which to load override IR/PTX/AMDGCN files when `TRITON_KERNEL_OVERRIDE=1`.
+
+    These variables are used together in the kernel override workflow described below.
+  </Accordion>
+
+  <Accordion title="Autotuning and performance">
+    **`TRITON_PRINT_AUTOTUNING=1`** — Prints the best autotuning configuration and total time spent for each kernel after autotuning completes. Useful for understanding which tile sizes and configurations the autotuner selects.
+
+    ```bash
+    TRITON_PRINT_AUTOTUNING=1 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="IR location remapping">
+    **`USE_IR_LOC={ttir,ttgir}`** — Reparses the IR so that location information corresponds to line numbers in the IR file with the specified extension, rather than line numbers in the Python source file. This provides a direct mapping from IR instructions to PTX/LLVM IR and is useful when using performance profiling tools.
+
+    ```bash
+    USE_IR_LOC=ttgir python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="Frontend debugging">
+    **`TRITON_FRONT_END_DEBUGGING=1`** — Disables exception wrapping in the compiler frontend. Normally, frontend errors are caught and re-raised with a simplified message. Setting this variable allows the full stack trace to propagate, which is useful when tracking down compiler frontend bugs.
+
+    **`TRITON_ALWAYS_COMPILE=1`** — Forces kernel recompilation regardless of cache hits. Use this when iterating on compiler changes to ensure you are not picking up stale cached artifacts.
+
+    ```bash
+    TRITON_FRONT_END_DEBUGGING=1 TRITON_ALWAYS_COMPILE=1 python my_kernel.py
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Kernel override workflow
+
+The kernel override workflow lets you manually edit the IR or PTX at any compilation stage and re-run the kernel with your modified code. This is invaluable when experimenting with compiler output or testing a specific PTX sequence.
+
+<Steps>
+  <Step title="Set up the environment">
+    Configure all required variables before running your script:
+
+    ```bash
+    export TRITON_ALWAYS_COMPILE=1
+    export TRITON_KERNEL_DUMP=1
+    export TRITON_DUMP_DIR=/tmp/triton_dump
+    export TRITON_KERNEL_OVERRIDE=1
+    export TRITON_OVERRIDE_DIR=/tmp/triton_override
+    ```
+  </Step>
+
+  <Step title="Run the kernel once to dump all IR stages">
+    Running your script will populate `TRITON_DUMP_DIR` with subdirectories named by kernel hash, each containing the IR from every compilation stage plus the final PTX or AMDGCN.
+
+    ```bash
+    python my_kernel.py
+    ls /tmp/triton_dump/
+    ```
+  </Step>
+
+  <Step title="Copy the kernel hash directory to the override directory">
+    Copy the directory for the kernel you want to modify from the dump directory to the override directory:
+
+    ```bash
+    cp -r /tmp/triton_dump/<kernel_hash> /tmp/triton_override/
+    ```
+  </Step>
+
+  <Step title="Delete stages you don't want to override">
+    Remove all stage files except the one you want to modify. Triton will use your file for that stage and compile the remaining stages normally.
+
+    ```bash
+    cd /tmp/triton_override/<kernel_hash>
+    ls      # shows e.g. ttir, ttgir, llir, ptx
+    rm ttir ttgir llir    # keep only ptx if you want to test custom PTX
+    # edit ptx with your changes
+    ```
+  </Step>
+
+  <Step title="Run the kernel again with the override in effect">
+    On the second run, Triton will load your modified file for the overridden stage and proceed from there:
+
+    ```bash
+    python my_kernel.py
+    ```
+  </Step>
+</Steps>
+
+<Warning>
+  The kernel hash depends on the kernel source and configuration. If you modify the Python kernel or its launch parameters, the hash will change and the override directory will no longer match. Re-run the dump step to get the new hash.
+</Warning>
+
+## Inspecting the compiler pipeline
+
+You can hook into the compiler's `add_stages` function to inspect or modify pipeline stages programmatically:
+
+```python
+import triton
+
+def inspect_stages(_self, stages, options, language, capability):
+    print(f"Compilation stages: {list(stages.keys())}")
+    # Optionally modify stages here
+
+triton.knobs.runtime.add_stages_inspection_hook = inspect_stages
+```
+
+This approach is documented further in the [Plugins README](https://github.com/triton-lang/triton/blob/main/lib/Plugins/README.md) for out-of-tree compiler pass plugins.

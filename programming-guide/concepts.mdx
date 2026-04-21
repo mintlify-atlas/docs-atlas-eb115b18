@@ -1,0 +1,139 @@
+---
+title: "Triton Programming Model: Blocked SPMD and Tile Concepts"
+description: "Understand how Triton's blocked SPMD model differs from CUDA, how the compiler auto-optimizes tile-based kernels, and how to structure launch grids."
+---
+
+Triton takes a different approach to GPU programming than CUDA. Where CUDA threads are scalar and must be explicitly grouped into blocks by the programmer, Triton programs operate directly on *blocks* of data — the threads within each block are managed implicitly by the compiler. This single shift in perspective is what allows Triton to apply a wide range of aggressive optimizations automatically, without requiring the programmer to reason about every detail of memory layout, thread scheduling, or hardware intrinsics.
+
+## Scalar programs vs. blocked programs
+
+The core distinction between CUDA and Triton is which entity gets parallelized at the programming level.
+
+| | CUDA | Triton |
+|---|---|---|
+| Execution model | Scalar Program, Blocked Threads | Blocked Program, Scalar Threads |
+| Parallelism unit | Individual threads | Program instances operating on tiles |
+| Memory accesses | Per-element, manually batched | Per-block (e.g. `A[m:m+MB, k:k+KB]`) |
+| Compiler visibility | Low — scalar operations | High — full tile data-flow |
+
+In CUDA, each thread computes a single output element and the programmer groups threads into blocks with shared memory. In Triton, each *program instance* computes a tile of output — `C[m:m+MB, n:n+NB]` — and the compiler is responsible for mapping that tile computation onto GPU threads efficiently.
+
+This is not merely syntactic sugar. Because the compiler sees blocked data-flow rather than scalar operations, it can reason about tile-level memory access patterns and apply optimizations that would require manual effort in CUDA.
+
+## The SPMD execution model
+
+Triton follows a **Single Program, Multiple Data** (SPMD) model. You write one kernel function; the runtime launches many instances of it in parallel. Each instance identifies itself using `tl.program_id(axis)` and finds out how many total instances exist with `tl.num_programs(axis)`.
+
+```python
+import triton
+import triton.language as tl
+
+@triton.jit
+def vector_add_kernel(
+    x_ptr, y_ptr, output_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
+```
+
+The launch grid defines how many program instances run. For a 1D grid:
+
+```python
+grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']),)
+vector_add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+```
+
+For 2D kernels such as matrix multiplication, you use a 2D grid:
+
+```python
+grid = lambda meta: (
+    triton.cdiv(M, meta['BLOCK_M']),
+    triton.cdiv(N, meta['BLOCK_N']),
+)
+```
+
+Each program instance computes its own tile of the output, and all instances run in parallel across GPU SMs.
+
+## Constexpr values and code generation
+
+Parameters annotated with `tl.constexpr` are compile-time constants. Their primary role is to define tile shapes — `BLOCK_SIZE`, `BLOCK_M`, `BLOCK_N`, `BLOCK_K` — so that the compiler knows tensor dimensions statically and can make optimal decisions about register allocation, loop unrolling, and instruction selection.
+
+```python
+@triton.jit
+def matmul_kernel(
+    a_ptr, b_ptr, c_ptr,
+    M, N, K,
+    stride_am, stride_ak,
+    stride_bk, stride_bn,
+    stride_cm, stride_cn,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+):
+    ...
+```
+
+When you autotune, the autotuner generates separate compiled binaries for each combination of `tl.constexpr` values. This is how Triton achieves hardware-specific performance without requiring the programmer to write architecture-specific code.
+
+## What the compiler optimizes automatically
+
+A key challenge in the blocked programming model is *work scheduling* — figuring out how to partition the work done by each program instance for efficient execution on GPU hardware. Triton addresses this through **block-level data-flow analysis**: the compiler statically analyzes control- and data-flow across entire blocks, then applies a broad set of optimizations automatically.
+
+<AccordionGroup>
+  <Accordion title="Memory coalescing">
+    The compiler analyzes tile-level memory access patterns and rearranges thread-to-address mappings to ensure memory transactions are coalesced — multiple threads accessing contiguous addresses are merged into single wide memory operations, maximizing DRAM bandwidth.
+  </Accordion>
+
+  <Accordion title="Thread swizzling">
+    To improve L2 cache hit rates in multi-SM execution, the compiler can reorder the mapping from program IDs to output tiles. For matrix multiplication, a swizzled mapping ensures that groups of simultaneously-running program instances share cache lines in the operand matrices.
+  </Accordion>
+
+  <Accordion title="Pre-fetching and async copy scheduling">
+    For kernels with a reduction loop (e.g., the K loop in GEMM), the compiler can overlap global memory loads for iteration `k+1` with the compute from iteration `k`, using asynchronous copy instructions (e.g., `cp.async` on NVIDIA hardware). This hides memory latency.
+  </Accordion>
+
+  <Accordion title="Automatic vectorization">
+    Since the compiler sees full tile load/store operations, it can generate optimal vectorized memory instructions (e.g., `ld.global.v4` or `ld.global.v8`) rather than requiring the programmer to manually construct vectorized accesses.
+  </Accordion>
+
+  <Accordion title="Tensor core instruction selection">
+    When tile shapes and data types match tensor core requirements, the compiler automatically selects matrix-multiply-accumulate (MMA) instructions. You write `tl.dot(a, b)` and the compiler emits `mma.sync.aligned.*` PTX instructions targeting the appropriate tensor core variant for your GPU generation.
+  </Accordion>
+
+  <Accordion title="Shared memory allocation and synchronization">
+    The compiler manages shared memory (SMEM) allocation for tiles that need to be staged from global memory. It inserts `__syncthreads()` barriers automatically at the correct points, so you never have to reason about synchronization when writing kernels.
+  </Accordion>
+</AccordionGroup>
+
+## Tile-based iteration spaces
+
+Blocked algorithms partition computation into tiles that fit in fast on-chip memory. A GEMM kernel iterates over `K` in steps of `BLOCK_K`, staging tiles of `A` and `B` through shared memory at each step:
+
+```python
+accumulator = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+for k in range(0, tl.cdiv(K, BLOCK_K)):
+    a = tl.load(a_ptrs, mask=offs_k[None, :] < K - k * BLOCK_K, other=0.0)
+    b = tl.load(b_ptrs, mask=offs_k[:, None] < K - k * BLOCK_K, other=0.0)
+    accumulator = tl.dot(a, b, accumulator)
+    a_ptrs += BLOCK_K * stride_ak
+    b_ptrs += BLOCK_K * stride_bk
+```
+
+This structure is why Triton can achieve near-cuBLAS performance with far less code: the tile size determines the optimal reuse ratio, and the compiler handles every detail of making that reuse happen on-chip.
+
+Tile-based iteration spaces also unlock **sparse operations**. Because loop bounds and strides can depend on runtime values, you can write kernels where the iteration space is data-dependent — something that polyhedral compilers and scheduling languages struggle with due to their affine constraints. For example, a sparse attention kernel can iterate only over the non-zero blocks in the attention mask.
+
+<Note>
+  Unlike CUDA, you do not manually manage `__shared__` arrays, `__syncthreads()`, or thread indices within a warp. The Triton compiler infers all of these from your tile-level operations.
+</Note>
+
+## Summary
+
+Triton's blocked SPMD model places the tile — not the thread — at the center of the programming interface. Each program instance operates on a well-defined region of data; the compiler owns the details of mapping that operation onto GPU hardware. The result is that you write kernels at roughly the same level of abstraction as you would in NumPy or PyTorch, but the generated code matches hand-tuned CUDA libraries in performance.

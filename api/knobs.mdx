@@ -1,0 +1,505 @@
+---
+title: "Triton Configuration Knobs & Environment Variables"
+description: "Complete reference for triton.knobs — set via Python or environment variables to control compilation, IR dumping, autotuning, caching, and backend behavior."
+---
+
+Triton exposes its entire configuration surface through `triton.knobs`, a structured Python object that maps 1-to-1 with environment variables. You can set any knob either at the Python level (takes effect immediately and also propagates to the matching environment variable) or by setting the environment variable before launching Python.
+
+```python
+import triton
+
+# Python API — takes effect immediately
+triton.knobs.compilation.dump_ir = True
+triton.knobs.runtime.interpret    = True
+
+# Reset to environment-variable default
+del triton.knobs.compilation.dump_ir
+```
+
+```bash
+# Equivalent environment variable approach
+TRITON_KERNEL_DUMP=1 TRITON_INTERPRET=1 python my_kernel.py
+```
+
+<Note>
+Some variables documented below only affect Triton's C++ layer and have no
+corresponding Python knob. Those are marked **C++ only** and must be set
+as environment variables before Python starts.
+</Note>
+
+---
+
+## Runtime & interpreter
+
+<AccordionGroup>
+  <Accordion title="TRITON_INTERPRET — run kernels in Python interpreter">
+    **Knob:** `triton.knobs.runtime.interpret`  
+    **Type:** `bool` | **Default:** `False`
+
+    Runs kernels through Triton's pure-Python interpreter instead of compiling
+    and launching on the GPU. No GPU is required. You can place Python
+    breakpoints inside your kernel source.
+
+    ```bash
+    TRITON_INTERPRET=1 python my_kernel.py
+    ```
+
+    ```python
+    triton.knobs.runtime.interpret = True
+    ```
+
+    <Tip>
+      Insert `import pdb; pdb.set_trace()` directly inside a `@triton.jit`
+      kernel when the interpreter is active to step through tensor operations
+      line by line.
+    </Tip>
+  </Accordion>
+
+  <Accordion title="TRITON_DEBUG — verbose launch logging">
+    **Knob:** `triton.knobs.runtime.debug` (cached bool)  
+    **Type:** `bool` | **Default:** `False`
+
+    Enables verbose debug output for kernel launches. The value is cached at
+    import time for performance; call `triton.knobs.refresh_knobs()` after
+    changing it at runtime.
+
+    ```bash
+    TRITON_DEBUG=1 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_DEFAULT_BACKEND — select hardware backend">
+    **Knob:** set via environment only  
+    **Type:** `str` (backend name, e.g. `"cuda"` or `"hip"`) | **Default:** auto-detected
+
+    Forces a specific backend when multiple are available. Without this,
+    Triton requires exactly one active driver to be present.
+
+    ```bash
+    TRITON_DEFAULT_BACKEND=cuda python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_OVERRIDE_ARCH — mock a different architecture">
+    **Knob:** `triton.knobs.runtime.override_arch`  
+    **Type:** `str | None` | **Default:** `None`
+
+    Overrides the detected GPU architecture string (e.g. `"sm_90"`) for
+    compilation purposes. Useful for testing codegen on an architecture you
+    don't physically have.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Compilation
+
+<AccordionGroup>
+  <Accordion title="TRITON_ALWAYS_COMPILE — bypass disk cache">
+    **Knob:** `triton.knobs.compilation.always_compile`  
+    **Type:** `bool` | **Default:** `False`
+
+    Forces recompilation on every launch, ignoring any cached artifact. Useful
+    when iterating on kernel source or testing cache-invalidation logic.
+
+    ```bash
+    TRITON_ALWAYS_COMPILE=1 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_F32_DEFAULT — fp32 precision for tl.dot">
+    **Knob:** `triton.knobs.language.fp32_default`  
+    **Type:** `str | None` | **Default:** `None` (backend chooses)
+
+    Sets the default input precision for `tl.dot` when operands are 32-bit
+    floats. Accepted values:
+
+    | Value | Meaning |
+    |---|---|
+    | `ieee` | Full IEEE 754 fp32 precision |
+    | `tf32` | TensorFloat-32 (faster, slightly less precise) |
+    | `tf32x3` | Three-TF32 emulation of full fp32 precision |
+
+    ```bash
+    TRITON_F32_DEFAULT=tf32 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_DEFAULT_FP_FUSION — control fma fusion">
+    **Knob:** `triton.knobs.language.default_fp_fusion`  
+    **Type:** `bool` | **Default:** `True`
+
+    Controls whether the compiler fuses multiply-add sequences into FMA
+    instructions. Set to `0` to disable.
+
+    ```bash
+    TRITON_DEFAULT_FP_FUSION=0 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="DISABLE_LLVM_OPT — disable LLVM optimizations">
+    **Type:** `bool | str` | **Default:** not set  
+    **C++ only** — no Python knob
+
+    When set to a truthy value, disables all LLVM optimizations during
+    `make_llir` and `make_ptx`. Can also be a comma-separated list of specific
+    optimization flags to disable:
+
+    ```bash
+    DISABLE_LLVM_OPT=1 python my_kernel.py
+    # or selectively:
+    DISABLE_LLVM_OPT="disable-lsr" python my_kernel.py
+    ```
+
+    <Note>
+      Loop strength reduction (`disable-lsr`) is known to cause up to 10%
+      performance variance on register-pressure-heavy kernels.
+    </Note>
+  </Accordion>
+
+  <Accordion title="TRITON_FRONT_END_DEBUGGING — raw frontend tracebacks">
+    **Knob:** `triton.knobs.compilation.front_end_debugging`  
+    **Type:** `bool` | **Default:** `False`
+
+    Disables the exception-wrapping that strips internal compiler frames from
+    tracebacks. Enable this to see the full stack trace from the code generator
+    when debugging `CompilationError`.
+
+    ```bash
+    TRITON_FRONT_END_DEBUGGING=1 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_ENABLE_ASAN — address sanitizer (AMD)">
+    **Knob:** `triton.knobs.compilation.enable_asan`  
+    **Type:** `bool` | **Default:** `False`
+
+    Invokes the LLVM address sanitizer to detect memory leaks and
+    out-of-bounds accesses. Currently only supported on the AMD backend.
+  </Accordion>
+
+  <Accordion title="TRITON_DISABLE_LINE_INFO — strip debug line info">
+    **Knob:** `triton.knobs.compilation.disable_line_info`  
+    **Type:** `bool` | **Default:** `False`
+
+    Removes all line-number debug information from the compiled module.
+    Reduces binary size at the cost of debuggability.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## IR dumping & debugging
+
+<AccordionGroup>
+  <Accordion title="MLIR_ENABLE_DUMP — dump MLIR IR before every pass">
+    **Type:** `bool | str` | **Default:** not set  
+    **C++ only**
+
+    Dumps the MLIR IR to stderr before every MLIR pass. Set to `1` for all
+    kernels, or set to a kernel name to dump only that kernel.
+
+    ```bash
+    MLIR_ENABLE_DUMP=1 python my_kernel.py 2>&1 | less
+    MLIR_ENABLE_DUMP=add_kernel python my_kernel.py 2>&1
+    ```
+
+    Use `MLIR_DUMP_PATH=<dir>` to write files instead of stderr.
+  </Accordion>
+
+  <Accordion title="TRITON_KERNEL_DUMP — dump all IR stages to disk">
+    **Knob:** `triton.knobs.compilation.dump_ir`  
+    **Type:** `bool` | **Default:** `False`
+
+    Writes the IR from every compilation stage (`.ttir`, `.ttgir`, `.llir`,
+    `.ptx`/`.amdgcn`, `.cubin`) to `TRITON_DUMP_DIR`.
+
+    ```bash
+    TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=/tmp/dump python my_kernel.py
+    ls /tmp/dump/
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_DUMP_DIR — directory for IR dumps">
+    **Knob:** `triton.knobs.cache.dump_dir`  
+    **Type:** `str` | **Default:** `~/.triton/dump`
+
+    Specifies the output directory when `TRITON_KERNEL_DUMP=1`.
+  </Accordion>
+
+  <Accordion title="TRITON_KERNEL_OVERRIDE — replace IR stages with custom files">
+    **Knob:** `triton.knobs.compilation.override`  
+    **Type:** `bool` | **Default:** `False`
+
+    Loads IR files from `TRITON_OVERRIDE_DIR` instead of running the
+    corresponding compilation stage. Combine with `TRITON_ALWAYS_COMPILE=1`
+    and `TRITON_KERNEL_DUMP=1` to edit and re-inject any stage of the pipeline.
+  </Accordion>
+
+  <Accordion title="TRITON_OVERRIDE_DIR — directory for override files">
+    **Knob:** `triton.knobs.cache.override_dir`  
+    **Type:** `str` | **Default:** `~/.triton/override`
+  </Accordion>
+
+  <Accordion title="LLVM_IR_ENABLE_DUMP — dump LLVM IR before every pass">
+    **Type:** `bool` | **Default:** not set  
+    **C++ only**
+
+    Dumps LLVM IR before every LLVM pass.
+
+    ```bash
+    LLVM_IR_ENABLE_DUMP=1 python my_kernel.py 2>&1 | less
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_ENABLE_LLVM_DEBUG — full LLVM debug output">
+    **Type:** `bool` | **Default:** not set  
+    **C++ only**
+
+    Passes `-debug` to LLVM, printing extremely verbose debugging information.
+    Use `TRITON_LLVM_DEBUG_ONLY=<comma-separated>` to limit output to specific
+    pass or component names (equivalent to `-debug-only`).
+
+    ```bash
+    TRITON_LLVM_DEBUG_ONLY="tritongpu-remove-layout-conversions" python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_REPRODUCER_PATH — generate MLIR reproducers">
+    **Type:** `str` | **Default:** not set  
+    **C++ only**
+
+    Writes an MLIR reproducer file before each compiler stage. If a stage
+    fails, the path holds the reproducer captured just before the failing pass.
+
+    ```bash
+    TRITON_REPRODUCER_PATH=/tmp/repro.mlir python my_kernel.py
+    # Then reproduce locally:
+    triton-opt /tmp/repro.mlir --run-reproducer
+    ```
+  </Accordion>
+
+  <Accordion title="USE_IR_LOC — remap source locations to IR lines">
+    **Knob:** `triton.knobs.compilation.use_ir_loc`  
+    **Type:** `str | None` | **Default:** `None`
+
+    Accepted values: `ttir` or `ttgir`. Re-maps debug source locations to line
+    numbers of the specified IR file instead of the original Python source.
+    Useful when profiling with perf tools to correlate PTX instructions with IR.
+  </Accordion>
+
+  <Accordion title="MLIR_ENABLE_TIMING / LLVM_ENABLE_TIMING — pass timing">
+    **Type:** `bool` | **Default:** not set  
+    **C++ only**
+
+    Prints per-pass timing breakdowns for MLIR and LLVM respectively.
+
+    ```bash
+    MLIR_ENABLE_TIMING=1 python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="MLIR_ENABLE_DIAGNOSTICS — control diagnostic verbosity">
+    **Type:** `str` | **Default:** errors only  
+    **C++ only**
+
+    Comma-separated options: `warnings`, `remarks`, `stacktraces`, `operations`.
+
+    ```bash
+    MLIR_ENABLE_DIAGNOSTICS=remarks,operations python my_kernel.py
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Autotuning
+
+<AccordionGroup>
+  <Accordion title="TRITON_PRINT_AUTOTUNING — print best config after tuning">
+    **Knob:** `triton.knobs.autotuning.print`  
+    **Type:** `bool` | **Default:** `False`
+
+    After autotuning completes, prints the winning `Config`, total benchmarking
+    time, and the tuning key.
+
+    ```bash
+    TRITON_PRINT_AUTOTUNING=1 python my_training.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_CACHE_AUTOTUNING — persist best config to disk">
+    **Knob:** `triton.knobs.autotuning.cache`  
+    **Type:** `bool` | **Default:** `False`
+
+    Writes the winning autotuning result to the disk cache so subsequent runs
+    skip benchmarking. Disabled automatically when the interpreter is active.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Cache & home directory
+
+<AccordionGroup>
+  <Accordion title="TRITON_HOME — relocate the .triton directory">
+    **Knob:** `triton.knobs.cache.home_dir`  
+    **Type:** `str` | **Default:** `~/`
+
+    Moves the entire `~/.triton/` tree to `<TRITON_HOME>/.triton/`. Useful on
+    systems where the home directory is slow (NFS) or space-constrained.
+
+    ```bash
+    export TRITON_HOME=/fast/scratch
+    ```
+
+    Can be changed at any time — even between kernel launches.
+  </Accordion>
+
+  <Accordion title="TRITON_CACHE_DIR — compiled kernel cache directory">
+    **Knob:** `triton.knobs.cache.dir`  
+    **Type:** `str` | **Default:** `~/.triton/cache`
+  </Accordion>
+
+  <Accordion title="TRITON_CACHE_MANAGER — pluggable cache backend class">
+    **Knob:** `triton.knobs.cache.manager_class`  
+    **Type:** `str` (MODULE:CLASS) | **Default:** `FileCacheManager`
+
+    ```bash
+    TRITON_CACHE_MANAGER=mymodule:MyCacheManager python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_REMOTE_CACHE_BACKEND — distributed cache backend">
+    **Knob:** `triton.knobs.cache.remote_manager_class`  
+    **Type:** `str` (MODULE:CLASS) | **Default:** not set
+
+    ```bash
+    TRITON_REMOTE_CACHE_BACKEND=triton.runtime.cache:RedisRemoteCacheBackend
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_REDIS_HOST / TRITON_REDIS_PORT / TRITON_REDIS_KEY_FORMAT">
+    **Knobs:** `triton.knobs.redis.host`, `.port`, `.key_format`
+
+    Redis connection settings used by `RedisRemoteCacheBackend`.
+
+    | Variable | Default |
+    |---|---|
+    | `TRITON_REDIS_HOST` | `localhost` |
+    | `TRITON_REDIS_PORT` | `6379` |
+    | `TRITON_REDIS_KEY_FORMAT` | `triton:{key}:{filename}` |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Build & toolchain
+
+<AccordionGroup>
+  <Accordion title="MAX_JOBS — build parallelism">
+    **Type:** `int` | **Default:** system CPU count  
+    **Build time only**
+
+    Limits the number of parallel compile jobs when building Triton from
+    source. Useful on machines with limited RAM.
+
+    ```bash
+    MAX_JOBS=4 pip install -e .
+    ```
+  </Accordion>
+
+  <Accordion title="CC — C compiler override">
+    **Knob:** `triton.knobs.build.cc`  
+    **Type:** `str | None` | **Default:** system `cc`
+  </Accordion>
+
+  <Accordion title="TRITON_BUILD_WITH_CLANG_LLD — faster builds with clang/lld">
+    **Type:** `bool` | **Default:** not set  
+    **Build time only**
+
+    ```bash
+    TRITON_BUILD_WITH_CLANG_LLD=true pip install -e .
+    ```
+  </Accordion>
+
+  <Accordion title="TRITON_BUILD_WITH_CCACHE — incremental builds">
+    **Type:** `bool` | **Default:** not set  
+    **Build time only**
+
+    ```bash
+    TRITON_BUILD_WITH_CCACHE=true pip install -e .
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## NVIDIA-specific knobs
+
+<AccordionGroup>
+  <Accordion title="PTXAS_OPTIONS — extra ptxas command-line flags">
+    **Knob:** `triton.knobs.nvidia.ptxas_options`  
+    **Type:** `str | None` | **Default:** not set
+
+    Passes additional flags directly to the `ptxas` assembler.
+
+    ```bash
+    PTXAS_OPTIONS="--verbose" python my_kernel.py
+    ```
+  </Accordion>
+
+  <Accordion title="DISABLE_PTXAS_OPT — disable ptxas optimizations">
+    **Knob:** `triton.knobs.nvidia.disable_ptxas_opt`  
+    **Type:** `bool` | **Default:** `False`
+  </Accordion>
+
+  <Accordion title="NVPTX_ENABLE_DUMP — dump NVPTX IR">
+    **Knob:** `triton.knobs.nvidia.dump_nvptx`  
+    **Type:** `bool` | **Default:** `False`
+  </Accordion>
+
+  <Accordion title="TRITON_LIBDEVICE_PATH / TRITON_LIBCUDA_PATH — custom library paths">
+    **Knobs:** `triton.knobs.nvidia.libdevice_path`, `.libcuda_path`
+
+    Override the paths to `libdevice.10.bc` and `libcuda.so` respectively.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## AMD-specific knobs
+
+<AccordionGroup>
+  <Accordion title="AMDGCN_USE_BUFFER_OPS — enable buffer memory operations">
+    **Knob:** `triton.knobs.amd.use_buffer_ops`  
+    **Type:** `bool` | **Default:** `True`
+  </Accordion>
+
+  <Accordion title="AMDGCN_ENABLE_DUMP — dump AMDGCN assembly">
+    **Knob:** `triton.knobs.amd.dump_amdgcn`  
+    **Type:** `bool` | **Default:** `False`
+  </Accordion>
+
+  <Accordion title="TRITON_DUMP_MIR / TRITON_SWAP_MIR — machine IR files">
+    **Knobs:** `triton.knobs.amd.dump_mir`, `.swap_mir`
+
+    `TRITON_DUMP_MIR` writes MIR files to the specified path for
+    debugging. `TRITON_SWAP_MIR` loads external MIR files instead of
+    the compiler-generated ones.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Knob scoping
+
+Use the `.scope()` context manager to temporarily change knobs within a block and restore them automatically on exit:
+
+```python
+with triton.knobs.compilation.scope():
+    triton.knobs.compilation.dump_ir = True
+    triton.knobs.cache.dump_dir = "/tmp/my_dump"
+    run_my_kernel()
+# knobs are restored here; TRITON_KERNEL_DUMP env var is also restored
+```

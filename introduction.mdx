@@ -1,0 +1,64 @@
+---
+title: "Introduction to Triton GPU Compiler"
+description: "Triton is an open-source language and compiler for writing custom GPU kernels in Python, offering CUDA-level performance at higher productivity."
+---
+
+Triton is an open-source language and compiler for writing highly efficient custom deep-learning primitives. It lets you express GPU kernels directly in Python using a blocked Single Program, Multiple Data (SPMD) programming model—giving you performance comparable to hand-tuned CUDA code without requiring you to reason about individual threads, warps, or shared memory banks.
+
+## What Triton is
+
+At its core, Triton is two things: a Python-embedded language (exposed via the `@triton.jit` decorator) and a compiler that lowers that language to optimized machine code for NVIDIA and AMD GPUs. You write a kernel once, and Triton handles coalescing, vectorization, shared-memory allocation, synchronization, and tensor-core instruction selection automatically.
+
+The project originated in the paper [Triton: An Intermediate Language and Compiler for Tiled Neural Network Computations](http://www.eecs.harvard.edu/~htk/publication/2019-mapl-tillet-kung-cox.pdf) (MAPL 2019). If you build on Triton in research, please cite that work.
+
+## The blocked SPMD programming model
+
+Traditional GPU programming (CUDA) follows a scalar program / blocked threads model: each thread computes a single scalar output, and the programmer orchestrates how thousands of threads cooperate. Triton inverts this: each *program instance* operates on a *block* of data, and the compiler decides how that block maps to hardware threads.
+
+In matrix multiplication, the contrast looks like this:
+
+| CUDA | Triton |
+|------|--------|
+| Scalar program, blocked threads | Blocked program, scalar threads |
+| Each thread computes one element `C[m, n]` | Each program computes a tile `C[m:m+MB, n:n+NB]` |
+| Programmer manages thread cooperation | Compiler manages thread cooperation |
+
+This block-level view gives the compiler a richer picture of data access patterns, enabling automatic optimizations such as pre-fetching, thread swizzling, and asynchronous copy scheduling—without any explicit programmer effort.
+
+## Key features
+
+<CardGroup cols={2}>
+  <Card title="@triton.jit" icon="bolt">
+    Decorate any Python function to compile it as a GPU kernel. No C++ required. Triton infers shapes and types from your tensor arguments.
+  </Card>
+  <Card title="Autotuning" icon="sliders">
+    Use `@triton.autotune` to search over block sizes, pipeline stages, and other meta-parameters automatically on first run.
+  </Card>
+  <Card title="MLIR backend" icon="cpu">
+    Triton 2.0+ compiles through an MLIR pipeline, enabling aggressive optimization passes and clean integration with LLVM code generation.
+  </Card>
+  <Card title="NVIDIA and AMD support" icon="microchip">
+    Runs on NVIDIA GPUs (Compute Capability 8.0+) and AMD GPUs (ROCm 6.2+). CPU support is under active development.
+  </Card>
+</CardGroup>
+
+## How Triton compares to CUDA
+
+Triton is not a replacement for CUDA's full API surface, but for compute kernels it offers:
+
+- **Higher productivity** — kernels are pure Python, testable with standard tooling, and far shorter than equivalent CUDA C++
+- **Automatic optimization** — the compiler applies coalescing, vectorization, and shared-memory management that CUDA programmers must write by hand
+- **Similar performance** — Triton-generated code reaches vendor-library throughput on common operations like matrix multiplication, softmax, and flash attention
+
+The trade-off is flexibility at the warp/thread level. If your kernel requires precise warp-synchronous primitives or custom shared-memory layouts that the compiler cannot infer, raw CUDA may still be necessary.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install Triton from pip or build from source.
+  </Card>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write and run your first vector-addition kernel in under five minutes.
+  </Card>
+</CardGroup>

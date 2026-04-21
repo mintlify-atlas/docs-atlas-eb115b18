@@ -1,0 +1,172 @@
+---
+title: "Installing Triton: pip, source, and custom LLVM"
+description: "Install Triton 3.7 on Linux via pip for CPython 3.10–3.14, or build from source with a custom LLVM for NVIDIA and AMD GPU targets."
+---
+
+Triton runs on Linux and targets NVIDIA GPUs (Compute Capability 8.0+) and AMD GPUs (ROCm 6.2+). The fastest path is a one-line pip install; building from source is needed when you want to modify the compiler or link against a custom LLVM.
+
+## Compatibility
+
+<CardGroup cols={2}>
+  <Card title="Supported platforms" icon="linux">
+    Linux only. Windows and macOS are not supported.
+  </Card>
+  <Card title="Python versions" icon="python">
+    CPython 3.10, 3.11, 3.12, 3.13, and 3.14.
+  </Card>
+  <Card title="NVIDIA GPUs" icon="microchip">
+    Compute Capability 8.0 or higher (Ampere, Hopper, Ada Lovelace, Blackwell).
+  </Card>
+  <Card title="AMD GPUs" icon="microchip">
+    ROCm 6.2 or higher.
+  </Card>
+</CardGroup>
+
+## Install from pip (stable)
+
+The latest stable release is available on PyPI:
+
+```bash
+pip install triton
+```
+
+This installs pre-built binary wheels for CPython 3.10–3.14. No LLVM or CUDA toolkit installation is required—everything is bundled.
+
+## Install from source
+
+Build from source to develop or modify Triton itself, or to pick up unreleased fixes from the main branch.
+
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/triton-lang/triton.git
+    cd triton
+    ```
+  </Step>
+  <Step title="Install build-time dependencies">
+    ```bash
+    pip install -r python/requirements.txt
+    ```
+  </Step>
+  <Step title="Install in editable mode">
+    ```bash
+    pip install -e .
+    ```
+
+    If LLVM is not present on your system, the build script downloads and links against the official prebuilt LLVM static libraries automatically.
+  </Step>
+</Steps>
+
+### Using a virtual environment
+
+<CodeGroup>
+
+```bash venv
+git clone https://github.com/triton-lang/triton.git
+cd triton
+
+python -m venv .venv --prompt triton
+source .venv/bin/activate
+
+pip install -r python/requirements.txt
+pip install -e .
+```
+
+</CodeGroup>
+
+## Build with a custom LLVM
+
+Triton uses a specific LLVM revision (LLVM does not have a stable API). The required commit is tracked in `cmake/llvm-hash.txt`.
+
+<Steps>
+  <Step title="Find the required LLVM revision">
+    ```bash
+    cat cmake/llvm-hash.txt
+    ```
+    The file contains a full commit SHA, for example `49af6502c6dcb4a7f7520178bd14df396f78240c`.
+  </Step>
+  <Step title="Check out LLVM at that revision">
+    ```bash
+    git clone https://github.com/llvm/llvm-project.git
+    cd llvm-project
+    git checkout <commit-sha>
+    ```
+  </Step>
+  <Step title="Build LLVM">
+    ```bash
+    mkdir build && cd build
+    cmake -G Ninja \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DLLVM_ENABLE_ASSERTIONS=ON \
+      -DLLVM_ENABLE_PROJECTS="mlir;llvm;lld;clang" \
+      -DLLVM_TARGETS_TO_BUILD="host;NVPTX;AMDGPU" \
+      ../llvm
+    ninja
+    ```
+
+    <Note>This step takes a significant amount of time. Grab a snack.</Note>
+  </Step>
+  <Step title="Build Triton against your LLVM">
+    ```bash
+    export LLVM_BUILD_DIR=$HOME/llvm-project/build
+
+    cd <triton-repo>
+    LLVM_INCLUDE_DIRS=$LLVM_BUILD_DIR/include \
+    LLVM_LIBRARY_DIR=$LLVM_BUILD_DIR/lib \
+    LLVM_SYSPATH=$LLVM_BUILD_DIR \
+    pip install -e .
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  You can also run `make dev-install-llvm` from the Triton repository root. This single command builds LLVM at the pinned revision and installs Triton in one step.
+</Tip>
+
+## Build tips
+
+These environment variables speed up incremental builds significantly.
+
+| Variable | Effect |
+|----------|--------|
+| `TRITON_BUILD_WITH_CLANG_LLD=true` | Use clang and lld. `lld` gives noticeably faster link times. |
+| `TRITON_BUILD_WITH_CCACHE=true` | Enable ccache to skip recompiling unchanged objects. |
+| `MAX_JOBS=N` | Limit parallel compile jobs. Useful when the build runs out of memory. |
+| `TRITON_HOME=/some/path` | Relocate the `.triton` cache and download directory (default: `~/.triton`). |
+
+Pass `--no-build-isolation` to `pip install -e .` to avoid rebuilding `.a` files on every invocation.
+
+## Test your installation
+
+<Steps>
+  <Step title="One-time setup">
+    ```bash
+    make dev-install
+    ```
+    <Warning>
+      This reinstalls the local Triton build because PyTorch may have overwritten it with the public release version.
+    </Warning>
+  </Step>
+  <Step title="Run the test suite">
+    <CodeGroup>
+
+    ```bash with a GPU
+    make test
+    ```
+
+    ```bash without a GPU
+    make test-nogpu
+    ```
+
+    </CodeGroup>
+  </Step>
+</Steps>
+
+<Info>
+  You can also verify the install interactively by importing Triton and checking the version:
+
+  ```python
+  import triton
+  print(triton.__version__)  # e.g. 3.7.0
+  ```
+</Info>

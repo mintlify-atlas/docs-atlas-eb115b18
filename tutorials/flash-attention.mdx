@@ -1,0 +1,292 @@
+---
+title: "Flash Attention: Fused Attention Kernel in Triton"
+description: "Implement Flash Attention v2 in Triton: online softmax, tensor descriptors, and causal masking for O(N) memory usage and high GPU utilization."
+---
+
+Standard multi-head attention computes the full N×N attention matrix and stores it in DRAM. For long sequences this is both slow and memory-expensive: the matrix alone requires O(N²) storage. Flash Attention rewrites the algorithm so the attention matrix is never materialized—Q, K, and V are processed in tiles, and the softmax normalization is maintained in registers using an online algorithm. The result is O(N) memory usage and substantially higher GPU utilization.
+
+This tutorial walks through the Triton implementation from `06-fused-attention.py`, which is based on Flash Attention v2 by Tri Dao.
+
+<Warning>
+  This kernel requires **Compute Capability ≥ 8.0** (NVIDIA Ampere or newer, e.g., A100, H100) for optimal performance and full feature support. Hopper (CC 9.0) and Blackwell (CC 10.0) unlock additional optimizations such as warp specialization and FP8 output.
+</Warning>
+
+## Core idea: online softmax
+
+The key insight is that softmax can be computed incrementally without ever seeing the full row. For each new block of K values you update a running maximum `m_i` and a running sum `l_i`:
+
+```
+new_m = max(old_m, max(new_scores))
+alpha  = exp2(old_m - new_m)          # correction factor for old accumulator
+l_i    = l_i * alpha + sum(exp2(scores - new_m))
+acc    = acc  * alpha + p @ V_block
+```
+
+After all K blocks are processed, `acc / l_i` is the correctly normalized attention output—computed entirely in SRAM with no intermediate DRAM stores.
+
+## Kernel structure
+
+The implementation splits into two kernels: `_attn_fwd_inner` handles one stage of the inner K-loop, and `_attn_fwd` is the outer kernel that dispatches stages and writes the output.
+
+### Inner loop: `_attn_fwd_inner`
+
+```python attn_fwd_inner.py
+@triton.jit
+def _attn_fwd_inner(acc, l_i, m_i, q,
+                    desc_k, desc_v,
+                    offset_y, dtype: tl.constexpr, start_m, qk_scale,
+                    BLOCK_M: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_N: tl.constexpr,
+                    STAGE: tl.constexpr, offs_m: tl.constexpr, offs_n: tl.constexpr,
+                    N_CTX: tl.constexpr, warp_specialize: tl.constexpr, IS_HOPPER: tl.constexpr):
+    # Set the K range handled by this stage.
+    if STAGE == 1:
+        lo, hi = 0, start_m * BLOCK_M          # off-diagonal (unmasked) blocks
+    elif STAGE == 2:
+        lo, hi = start_m * BLOCK_M, (start_m + 1) * BLOCK_M   # diagonal block (causal mask)
+        lo = tl.multiple_of(lo, BLOCK_M)
+    else:
+        lo, hi = 0, N_CTX                       # non-causal: all blocks
+
+    offsetk_y = offset_y + lo
+    offsetv_y = offset_y + lo
+
+    for start_n in tl.range(lo, hi, BLOCK_N, warp_specialize=warp_specialize):
+        start_n = tl.multiple_of(start_n, BLOCK_N)
+
+        # Load K and compute QK^T.
+        k  = desc_k.load([offsetk_y, 0]).T
+        qk = tl.dot(q, k)
+
+        if STAGE == 2:
+            # Apply causal mask: positions in the future get -1e6.
+            mask = offs_m[:, None] >= (start_n + offs_n[None, :])
+            qk   = qk * qk_scale + tl.where(mask, 0, -1.0e6)
+            m_ij = tl.maximum(m_i, tl.max(qk, 1))
+            qk  -= m_ij[:, None]
+        else:
+            m_ij = tl.maximum(m_i, tl.max(qk, 1) * qk_scale)
+            qk   = qk * qk_scale - m_ij[:, None]
+
+        p     = tl.math.exp2(qk)
+        alpha = tl.math.exp2(m_i - m_ij)   # rescale old accumulator
+        l_ij  = tl.sum(p, 1)
+
+        # Update output accumulator.
+        acc   = acc * alpha[:, None]
+        v     = desc_v.load([offsetv_y, 0])
+        p     = p.to(dtype)
+        acc   = tl.dot(p, v, acc)
+
+        # Update running statistics.
+        l_i = l_i * alpha + l_ij
+        m_i = m_ij
+
+        offsetk_y += BLOCK_N
+        offsetv_y += BLOCK_N
+
+    return acc, l_i, m_i
+```
+
+<Steps>
+  <Step title="Determine stage range">
+    `STAGE` selects which K blocks this call processes: the fully off-diagonal (unmasked) blocks, the diagonal block that requires a causal mask, or all blocks for non-causal attention.
+  </Step>
+  <Step title="Load K and compute raw scores">
+    K is loaded via a tensor descriptor and transposed. The raw dot product `qk` is then scaled by `qk_scale = sm_scale * log2(e)`, converting from natural log to base-2 exponentiation used throughout for speed.
+  </Step>
+  <Step title="Apply causal mask (stage 2 only)">
+    For the diagonal block, positions where `offs_m < offs_n` (future tokens) receive a large negative bias, zeroing them out after `exp2`.
+  </Step>
+  <Step title="Update accumulator with online correction">
+    `alpha = exp2(m_i - m_ij)` corrects the previous partial sum for the new maximum. The accumulator and `l_i` are both rescaled before adding the new block's contribution.
+  </Step>
+</Steps>
+
+### Outer kernel: `_attn_fwd`
+
+```python attn_fwd.py
+@triton.autotune(
+    configs=list(filter(keep, configs)),
+    key=["N_CTX", "HEAD_DIM", "FP8_OUTPUT", "warp_specialize"],
+    prune_configs_by={'early_config_prune': prune_invalid_configs},
+)
+@triton.jit
+def _attn_fwd(sm_scale, M,
+              Z, H, desc_q, desc_k, desc_v, desc_o, N_CTX,
+              HEAD_DIM: tl.constexpr,
+              BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+              FP8_OUTPUT: tl.constexpr,
+              STAGE: tl.constexpr,
+              warp_specialize: tl.constexpr,
+              IS_HOPPER: tl.constexpr,
+              ):
+    dtype   = tl.float8e5 if FP8_OUTPUT else tl.float16
+    start_m = tl.program_id(0)        # which Q-tile (row block) this program handles
+    off_hz  = tl.program_id(1)        # which (batch, head) pair
+    off_z   = off_hz // H
+    off_h   = off_hz % H
+
+    # ... (tensor descriptor setup omitted for brevity) ...
+
+    # Initialize running max and sum per row in the Q tile.
+    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - float("inf")
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32) + 1.0
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], dtype=tl.float32)
+
+    # Rescale for base-2 exp.
+    qk_scale  = sm_scale * 1.44269504   # = sm_scale / ln(2)
+    q = desc_q.load([qo_offset_y, 0])
+
+    # Stage 1: off-diagonal blocks (causal=True skips; causal=False processes all).
+    if STAGE & 1:
+        acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q,
+                                         desc_k, desc_v, offset_y, dtype,
+                                         start_m, qk_scale,
+                                         BLOCK_M, HEAD_DIM, BLOCK_N,
+                                         4 - STAGE, offs_m, offs_n, N_CTX,
+                                         warp_specialize, IS_HOPPER)
+    # Stage 2: diagonal block with causal mask.
+    if STAGE & 2:
+        acc, l_i, m_i = _attn_fwd_inner(acc, l_i, m_i, q,
+                                         desc_k, desc_v, offset_y, dtype,
+                                         start_m, qk_scale,
+                                         BLOCK_M, HEAD_DIM, BLOCK_N,
+                                         2, offs_m, offs_n, N_CTX,
+                                         warp_specialize, IS_HOPPER)
+
+    # Epilogue: finalize normalization and write output.
+    m_i  += tl.math.log2(l_i)
+    acc   = acc / l_i[:, None]
+    tl.store(m_ptrs, m_i)
+    desc_o.store([qo_offset_y, 0], acc.to(dtype))
+```
+
+The grid has three dimensions: `(N_CTX / BLOCK_M, Z * H, 1)`. Each program owns one Q tile for one (batch, head) pair.
+
+## PyTorch autograd wrapper
+
+The kernel is wrapped in a `torch.autograd.Function` so that `.backward()` computes `dQ`, `dK`, and `dV` automatically:
+
+```python attention_class.py
+class _attention(torch.autograd.Function):
+
+    @staticmethod
+    def forward(ctx, q, k, v, causal, sm_scale, warp_specialize=True):
+        HEAD_DIM_Q, HEAD_DIM_K = q.shape[-1], k.shape[-1]
+        assert HEAD_DIM_Q == HEAD_DIM_K
+        assert HEAD_DIM_K in {16, 32, 64, 128, 256}
+
+        o     = torch.empty_like(q)
+        stage = 3 if causal else 1
+        M     = torch.empty((q.shape[0], q.shape[1], q.shape[2]),
+                             device=q.device, dtype=torch.float32)
+
+        def grid(META):
+            return (triton.cdiv(q.shape[2], META["BLOCK_M"]),
+                    q.shape[0] * q.shape[1],
+                    1)
+
+        _attn_fwd[grid](
+            sm_scale, M,
+            q.shape[0], q.shape[1],
+            desc_q, desc_k, desc_v, desc_o,
+            N_CTX=q.shape[2],
+            HEAD_DIM=HEAD_DIM_K,
+            FP8_OUTPUT=(q.dtype == torch.float8_e5m2),
+            STAGE=stage,
+            warp_specialize=warp_specialize,
+            IS_HOPPER=is_hopper(),
+        )
+        ctx.save_for_backward(q, k, v, o, M)
+        ctx.sm_scale = sm_scale
+        ctx.HEAD_DIM = HEAD_DIM_K
+        ctx.causal   = causal
+        return o
+
+
+attention = _attention.apply
+```
+
+Usage:
+
+```python usage.py
+q = torch.randn((4, 32, 1024, 128), dtype=torch.float16, device='cuda', requires_grad=True)
+k = torch.randn((4, 32, 1024, 128), dtype=torch.float16, device='cuda', requires_grad=True)
+v = torch.randn((4, 32, 1024, 128), dtype=torch.float16, device='cuda', requires_grad=True)
+
+out = attention(q, k, v, causal=True, sm_scale=0.5)
+```
+
+## Autotuning configuration
+
+Configs are generated automatically over a range of tile sizes and pipeline stages:
+
+```python autotune_configs.py
+NUM_STAGES_OPTIONS = [2, 3, 4]  # for non-HIP targets
+
+configs = [
+    triton.Config(
+        {'BLOCK_M': BM, 'BLOCK_N': BN},
+        num_stages=s, num_warps=w,
+        pre_hook=_host_descriptor_pre_hook,
+    )
+    for BM in [64, 128]
+    for BN in [32, 64, 128]
+    for s  in NUM_STAGES_OPTIONS
+    for w  in [4, 8]
+]
+```
+
+An `early_config_prune` function eliminates configurations where `BLOCK_M > N_CTX` or where, for causal attention, `BLOCK_M < BLOCK_N` (which would cause the masked diagonal stage to read no K tiles at all).
+
+## Benchmarking
+
+```python benchmark.py
+@triton.testing.perf_report(configs)
+def bench_flash_attention(BATCH, H, N_CTX, HEAD_DIM, causal, warp_specialize, mode, provider, device=DEVICE):
+    dtype = torch.float16
+    q = torch.randn((BATCH, H, N_CTX, HEAD_DIM), dtype=dtype, device=device, requires_grad=True)
+    k = torch.randn((BATCH, H, N_CTX, HEAD_DIM), dtype=dtype, device=device, requires_grad=True)
+    v = torch.randn((BATCH, H, N_CTX, HEAD_DIM), dtype=dtype, device=device, requires_grad=True)
+    sm_scale = 1.3
+
+    fn = lambda: attention(q, k, v, causal, sm_scale, warp_specialize)
+    if mode == "bwd":
+        o  = fn()
+        do = torch.randn_like(o)
+        fn = lambda: o.backward(do, retain_graph=True)
+
+    ms = triton.testing.do_bench(fn)
+    flops_per_matmul = 2.0 * BATCH * H * N_CTX * N_CTX * HEAD_DIM
+    total_flops = 2 * flops_per_matmul
+    if causal:
+        total_flops *= 0.5
+    if mode == "bwd":
+        total_flops *= 2.5   # 2.0 bwd + 0.5 recompute
+    return total_flops * 1e-12 / (ms * 1e-3)
+
+
+if __name__ == "__main__":
+    bench_flash_attention.run(save_path=".", print_data=True)
+```
+
+<Info>
+  Causal attention computes roughly half the FLOPs of full attention because the lower-triangular half of the attention matrix is skipped entirely. The TFLOPS formula accounts for this with the `* 0.5` factor.
+</Info>
+
+## Hardware-specific features
+
+<CardGroup cols={2}>
+  <Card title="Hopper (CC 9.0)" icon="microchip">
+    Supports warp specialization for non-causal forward passes via `warp_specialize=True`, overlapping compute and memory loads across warp groups.
+  </Card>
+  <Card title="Blackwell (CC 10.0)" icon="microchip">
+    Supports warp specialization for both causal and non-causal forward passes, plus FP8 input/output via `torch.float8_e5m2`. The non-transposed V layout for FP8 is unique to Blackwell.
+  </Card>
+  <Card title="FP8 output" icon="zap">
+    When `q.dtype == torch.float8_e5m2`, the kernel outputs FP8 directly. V must be provided in transposed layout `(HEAD_DIM, SEQ_LEN)` and Blackwell is required.
+  </Card>
+  <Card title="Tensor descriptors" icon="table">
+    On SM90+, `TensorDescriptor` objects replace raw pointer arithmetic, enabling hardware-accelerated 2-D tile loads with automatic bounds handling.
+  </Card>
+</CardGroup>

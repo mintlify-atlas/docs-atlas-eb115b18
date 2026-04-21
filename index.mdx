@@ -1,97 +1,80 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Triton: GPU Kernel Language and Compiler"
+description: "Write high-performance custom GPU kernels in Python. Triton delivers near-CUDA throughput with higher productivity using a blocked SPMD programming model."
 ---
 
-## Setting up
+Triton is an open-source language and compiler for writing highly efficient custom deep learning primitives. It lets you author GPU kernels entirely in Python — using a blocked SPMD model that abstracts thread-level management — while achieving throughput competitive with hand-tuned CUDA code on NVIDIA and AMD GPUs.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Installation" icon="download" href="/installation">
+    Install Triton via pip or build from source with custom LLVM support.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Write your first Triton kernel and run it on a GPU in minutes.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Tutorials" icon="graduation-cap" href="/tutorials/vector-add">
+    Step-by-step tutorials covering vector addition through fused attention.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="API Reference" icon="code" href="/api/triton">
+    Full reference for `triton`, `triton.language`, and the compiler API.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Triton?
 
-Everything you need to create world-class documentation.
+Triton occupies a unique position between raw CUDA and high-level ML compilers. The key idea is a **blocked SPMD** programming model: rather than scheduling individual threads, you write programs that operate on blocks of data. The Triton compiler handles data locality, memory coalescing, shared memory allocation, and synchronization automatically.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Concepts" icon="lightbulb" href="/programming-guide/concepts">
+    Understand the blocked SPMD model and how Triton compiles your kernels.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Debugging" icon="bug" href="/programming-guide/debugging">
+    Use the built-in interpreter and environment variable knobs to debug kernels.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="NVIDIA Backend" icon="microchip" href="/backends/nvidia">
+    Target NVIDIA GPUs with Compute Capability 8.0+ (Ampere and beyond).
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="AMD Backend" icon="microchip" href="/backends/amd">
+    Target AMD GPUs using ROCm 6.2+ with the same kernel source code.
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started in three steps
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install Triton">
+    ```bash
+    pip install triton
+    ```
+    Binary wheels are available for CPython 3.10–3.14 on Linux.
+  </Step>
+  <Step title="Write your first kernel">
+    ```python
+    import triton
+    import triton.language as tl
+
+    @triton.jit
+    def add_kernel(x_ptr, y_ptr, out_ptr, n: tl.constexpr, BLOCK: tl.constexpr):
+        pid = tl.program_id(0)
+        offs = pid * BLOCK + tl.arange(0, BLOCK)
+        mask = offs < n
+        x = tl.load(x_ptr + offs, mask=mask)
+        y = tl.load(y_ptr + offs, mask=mask)
+        tl.store(out_ptr + offs, x + y, mask=mask)
+    ```
+  </Step>
+  <Step title="Launch it from Python">
+    ```python
+    import torch
+    x = torch.randn(1024, device='cuda')
+    y = torch.randn(1024, device='cuda')
+    out = torch.empty_like(x)
+    add_kernel[(16,)](x, y, out, n=1024, BLOCK=64)
+    ```
+    See the full [vector addition tutorial](/tutorials/vector-add) for benchmarking.
+  </Step>
+</Steps>
+
+<Note>
+  Triton currently supports Linux only. NVIDIA GPUs require Compute Capability 8.0+ (Ampere, Hopper, Ada). AMD GPUs require ROCm 6.2+.
+</Note>

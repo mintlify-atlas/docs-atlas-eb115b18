@@ -1,0 +1,177 @@
+---
+title: "AMD ROCm Backend: HIP, AMDGCN & GPU Sanitizer"
+description: "Deploy Triton kernels on AMD GPUs with ROCm 6.2+, covering GFX architecture targeting, HSACO generation, async copy, and GPU address sanitizer support."
+---
+
+The AMD backend compiles Triton GPU IR to AMDGCN assembly using LLVM's AMDGPU target, then assembles and links an HSACO (Heterogeneous System Architecture Code Object) shared object that the HIP runtime loads at launch time. Like the NVIDIA backend, all intermediate representations can be inspected and overridden. AMD-specific features such as buffer operations, ping-pong scheduling, and GPU address sanitization are controlled through `triton.knobs`.
+
+## Supported hardware
+
+Triton requires ROCm 6.2 or later. Supported GFX architectures include:
+
+| Architecture family | GFX targets | Example hardware |
+|---|---|---|
+| CDNA2 | gfx90a | MI210, MI250, MI250X |
+| CDNA3 | gfx942 | MI300X, MI300A |
+| CDNA4 | gfx950 | MI350X |
+| RDNA3 | gfx1100, gfx1101, gfx1102 | RX 7900 XTX, RX 7800 XT |
+| RDNA4 | gfx1200, gfx1201 | RX 9070 XT |
+| GFX1250 | gfx1250 | — |
+
+<Note>
+  RDNA architectures use a 32-thread warp (wave32), while CDNA architectures
+  use a 64-thread warp (wave64). Triton infers the correct warp size from the
+  GFX target string automatically.
+</Note>
+
+## Compilation stages
+
+The AMD backend registers five stages via `HIPBackend.add_stages`:
+
+<Steps>
+  <Step title="ttir — Triton IR">
+    Runs the shared frontend passes. On architectures that support tensor
+    descriptors natively (`amd.supports_tdm`), descriptors are preserved;
+    on others, they are rewritten to pointer arithmetic.
+  </Step>
+  <Step title="ttgir — Triton GPU IR">
+    Assigns AMDGPU-specific layouts, accelerates matrix operations via
+    `amd.passes.ttgpuir.add_accelerate_matmul`, and applies the pipelining
+    strategy:
+
+    - **Async copy** (gfx950, gfx1250): uses hardware-accelerated global-to-LDS
+      copies, enabled by `is_async_copy_enabled`.
+    - **Block ping-pong scheduling** (gfx942, gfx950 with async): double-buffers
+      the pipeline to overlap compute and memory, enabled by
+      `is_pingpong_schedule_enabled`.
+    - **In-thread transpose** (gfx942): hoists layout conversions into the compute
+      thread to reduce LDS traffic.
+    - **Buffer operations**: converts flat global loads/stores to AMDGPU buffer
+      instructions when the tensor fits within a 2 GB address range.
+  </Step>
+  <Step title="llir — LLVM IR (MLIR)">
+    Lowers to LLVM dialect, allocates shared and global scratch memory, sets
+    kernel attributes (`amdgpu-flat-work-group-size`, `amdgpu-waves-per-eu`,
+    `uniform-work-group-size`), and links device libraries (`ocml.bc`,
+    `ockl.bc`). When ASAN is enabled, `asanrtl.bc` is linked and the `+xnack`
+    target feature is set.
+  </Step>
+  <Step title="amdgcn — AMDGCN assembly">
+    Translates LLVM IR to AMDGCN text. GFX11 targets pass
+    `-real-true16` disable flag to use the 16-bit register alias that avoids
+    register bank conflicts.
+  </Step>
+  <Step title="hsaco — HSACO binary">
+    Assembles AMDGCN to an object with `amd.assemble_amdgcn`, then links it
+    with `amd.link_hsaco` to produce the final loadable binary.
+  </Step>
+</Steps>
+
+## GFX architecture targeting
+
+The active GFX target is read from the ROCm runtime and passed to the compiler as a string such as `gfx942`. You can override it at runtime:
+
+```python
+import triton.knobs as knobs
+knobs.runtime.override_arch = "gfx942"
+```
+
+Or via environment variable:
+
+```bash
+# The backend honours the generic override_arch knob
+export TRITON_OVERRIDE_ARCH=gfx942
+```
+
+## Warp and wave configuration
+
+On CDNA architectures (GFX9x), each warp is 64 threads (wave64). On RDNA architectures (GFX10+) each warp is 32 threads (wave32). The `HIPOptions` dataclass sets `warp_size` automatically based on the GFX major version.
+
+You can tune occupancy with `waves_per_eu`, which maps to the LLVM `amdgpu-waves-per-eu` function attribute. Setting both min and max to the same non-zero value focuses the register allocator on a single target occupancy:
+
+```python
+my_kernel[grid](
+    ...,
+    num_warps=8,
+    num_stages=2,
+    waves_per_eu=2,    # AMD-only hint
+)
+```
+
+## ASAN: GPU address sanitizer
+
+Triton supports the LLVM GPU address sanitizer on AMD GPUs. It detects out-of-bounds memory accesses and memory leaks directly on the device.
+
+<Warning>
+  `TRITON_ENABLE_ASAN=1` is **only supported on the AMD backend**. Enabling it
+  on NVIDIA hardware raises a `RuntimeError`. It requires a ROCm build with
+  XNACK support and the ASAN runtime libraries documented at
+  [ROCm GPU Sanitizer docs](https://rocm.docs.amd.com/projects/llvm-project/en/latest/conceptual/using-gpu-sanitizer.html).
+</Warning>
+
+### Enabling ASAN
+
+```bash
+export TRITON_ENABLE_ASAN=1
+```
+
+When this variable is set, the compiler:
+
+1. Sets the `+xnack` target feature on the LLVM module and the kernel function.
+2. Links `asanrtl.bc` (the GPU ASAN runtime) instead of the standard device libraries.
+3. Adds `__asan_*` instrumentation via `kernel_fn.add_fn_asan_attr()`.
+
+### Recommended companion settings
+
+To give the sanitizer the best chance of pinpointing a fault at its origin, disable memory caching at every level of the ROCm stack:
+
+```bash
+export TRITON_ENABLE_ASAN=1
+# Disable PyTorch's CUDA caching allocator so all frees go back to the driver
+export PYTORCH_NO_CUDA_MEMORY_CACHING=1
+# Disable the HIP memory pool
+export HSA_DISABLE_FRAGMENT_ALLOCATOR=1
+```
+
+Refer to the [AMD ASAN test](https://github.com/triton-lang/triton/blob/main/third_party/amd/python/test/test_address_sanitizer.py) for a full example of how to configure the environment for sanitizer runs.
+
+## AMD-specific environment variables and knobs
+
+| Variable | Knob | Effect |
+|---|---|---|
+| `TRITON_ENABLE_ASAN` | `knobs.compilation.enable_asan` | Enable GPU address sanitizer (AMD only) |
+| `AMDGCN_USE_BUFFER_OPS` | `knobs.amd.use_buffer_ops` | Convert global loads/stores to buffer instructions (default: `True`) |
+| `TRITON_HIP_USE_ASYNC_COPY` | `knobs.amd.use_async_copy` | Force async copy on/off |
+| `TRITON_HIP_USE_BLOCK_PINGPONG` | `knobs.amd.use_block_pingpong` | Force block ping-pong scheduling on/off |
+| `TRITON_HIP_USE_IN_THREAD_TRANSPOSE` | `knobs.amd.use_in_thread_transpose` | Force in-thread transpose on/off |
+| `AMDGCN_ENABLE_DUMP` | `knobs.amd.dump_amdgcn` | Print AMDGCN assembly to stdout |
+| `TRITON_SWAP_MIR` | `knobs.amd.swap_mir` | Load MIR from a directory for instruction scheduling experiments |
+
+## FP8 support
+
+Native OCP FP8 variants (`fp8e4nv`, `fp8e5`) are available from CDNA4 (gfx950) and RDNA4 (gfx1200) onward. On earlier hardware, Triton software-emulates them. The UZ FP8 variants (`fp8e4b8`, `fp8e5b16`) are natively supported on CDNA3 (gfx942).
+
+## Performance tips
+
+<CardGroup cols={2}>
+  <Card title="Enable buffer operations on CDNA" icon="bolt">
+    `AMDGCN_USE_BUFFER_OPS=1` converts flat global memory accesses to
+    AMDGPU buffer instructions, which carry implicit bounds checking and often
+    achieve higher bandwidth on CDNA hardware.
+  </Card>
+  <Card title="Tune num_stages for your target" icon="gauge">
+    The default `num_stages=2` is conservative. On gfx942 with block ping-pong
+    enabled, `num_stages=3` or `4` can better hide memory latency for
+    compute-bound kernels like GEMM.
+  </Card>
+  <Card title="Use waves_per_eu for latency-bound kernels" icon="sliders">
+    For memory-bound kernels where instruction-level parallelism is limited,
+    increasing `waves_per_eu` lets the hardware scheduler cover latency with
+    more in-flight wavefronts.
+  </Card>
+  <Card title="Set schedule_hint for attention kernels" icon="brain">
+    Pass `schedule_hint="attention"` for flash-attention style kernels on
+    gfx942/gfx950. This enables IGLP-2 scheduling and sink-to-avoid-spills
+    heuristics that can improve throughput significantly.
+  </Card>
+</CardGroup>

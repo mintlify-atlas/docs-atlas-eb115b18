@@ -1,0 +1,166 @@
+---
+title: "Writing a Vector Addition Kernel in Triton"
+description: "Step-by-step guide to writing your first Triton GPU kernel: element-wise vector addition with masked loads, stores, and benchmarking."
+---
+
+Vector addition is the canonical starting point for Triton because it covers every primitive you need for almost every kernel you'll write: launch grids, program identifiers, pointer arithmetic, masked memory operations, and benchmarking with `triton.testing`. Once you understand how these pieces fit together for a 1-D problem, the same pattern extends naturally to 2-D tiles and beyond.
+
+## How Triton kernels work
+
+Triton follows an SPMD (Single Program, Multiple Data) execution model, identical in spirit to CUDA. You write one kernel function, and the runtime launches many independent copies—called **programs**—each responsible for a different slice of the data. Inside the kernel you call `tl.program_id(axis)` to find out which slice belongs to the current program, then do all your work on that slice using block-level vector operations.
+
+Unlike CUDA, you never write explicit thread-level loops. Instead, you operate on contiguous blocks of elements at once using `tl.arange`, `tl.load`, arithmetic operators, and `tl.store`. The compiler maps those block operations down to warp-level instructions automatically.
+
+## The kernel
+
+The kernel below adds two vectors element-wise. Each program handles a contiguous block of `BLOCK_SIZE` elements.
+
+```python add_kernel.py
+import torch
+import triton
+import triton.language as tl
+
+DEVICE = triton.runtime.driver.active.get_active_torch_device()
+
+
+@triton.jit
+def add_kernel(x_ptr,       # Pointer to first input vector
+               y_ptr,       # Pointer to second input vector
+               output_ptr,  # Pointer to output vector
+               n_elements,  # Total number of elements
+               BLOCK_SIZE: tl.constexpr,  # Elements processed per program
+               ):
+    # Each program gets a unique ID along axis 0.
+    pid = tl.program_id(axis=0)
+
+    # Compute the element indices this program is responsible for.
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+
+    # Guard against out-of-bounds accesses when n_elements % BLOCK_SIZE != 0.
+    mask = offsets < n_elements
+
+    # Load from DRAM into registers (out-of-bounds lanes read 0 by default).
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+
+    output = x + y
+
+    # Write back to DRAM, skipping out-of-bounds lanes.
+    tl.store(output_ptr + offsets, output, mask=mask)
+```
+
+<Steps>
+  <Step title="Identify the program slice">
+    `tl.program_id(axis=0)` returns an integer in `[0, grid_size)`. Multiplying by `BLOCK_SIZE` gives the start index of this program's chunk of the array.
+  </Step>
+  <Step title="Build offset and mask vectors">
+    `tl.arange(0, BLOCK_SIZE)` produces a vector `[0, 1, ..., BLOCK_SIZE-1]`. Adding `block_start` shifts it to the correct global indices. The `mask` vector ensures you never read or write past `n_elements`.
+  </Step>
+  <Step title="Load, compute, store">
+    `tl.load` and `tl.store` are the primary memory operations. The `mask` argument makes both operations predicated—masked-off lanes are silently skipped.
+  </Step>
+</Steps>
+
+### Why `tl.constexpr`?
+
+`BLOCK_SIZE: tl.constexpr` tells the Triton compiler that this parameter is a compile-time constant. That lets the compiler use it as a shape value in `tl.arange(0, BLOCK_SIZE)` and generate tight, unrolled code. You pass `constexpr` parameters as keyword arguments at the call site.
+
+## Launching the kernel
+
+```python launch.py
+def add(x: torch.Tensor, y: torch.Tensor):
+    output = torch.empty_like(x)
+    assert x.device == DEVICE and y.device == DEVICE and output.device == DEVICE
+    n_elements = output.numel()
+
+    # The grid is a callable that receives the kernel's meta-parameters
+    # and returns a tuple of grid dimensions.
+    grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']), )
+
+    # Tensors are automatically converted to pointers to their first element.
+    # constexpr parameters are passed as keyword arguments.
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+    return output
+```
+
+The `grid` lambda uses `triton.cdiv` (ceiling division) so that every element is covered even when `n_elements` is not a multiple of `BLOCK_SIZE`. The final program may read and write a partial block, but the mask prevents any out-of-bounds access.
+
+<Note>
+  `add_kernel[grid](...)` is syntactic sugar for indexing the JIT-compiled function with a launch grid before calling it. This is analogous to `kernel<<<grid, block>>>(...)` in CUDA.
+</Note>
+
+## Validation
+
+Triton kernels execute asynchronously. `torch.max` forces a synchronization that lets you compare results:
+
+```python validate.py
+torch.manual_seed(0)
+size = 98432
+x = torch.rand(size, device=DEVICE)
+y = torch.rand(size, device=DEVICE)
+
+output_torch = x + y
+output_triton = add(x, y)
+
+max_diff = torch.max(torch.abs(output_torch - output_triton))
+print(f"Max difference between torch and triton: {max_diff}")
+```
+
+For float32 the maximum difference should be zero (both paths use identical IEEE operations). If you see non-zero differences, check that both tensors reside on the same device.
+
+## Benchmarking
+
+Triton ships `triton.testing.do_bench` and a `@triton.testing.perf_report` decorator that handles warmup, repetitions, and result collection. The example below compares bandwidth for both the Triton kernel and PyTorch's built-in `+` operator:
+
+```python benchmark.py
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=['size'],
+        x_vals=[2**i for i in range(12, 28, 1)],
+        x_log=True,
+        line_arg='provider',
+        line_vals=['triton', 'torch'],
+        line_names=['Triton', 'Torch'],
+        styles=[('blue', '-'), ('green', '-')],
+        ylabel='GB/s',
+        plot_name='vector-add-performance',
+        args={},
+    ))
+def benchmark(size, provider):
+    x = torch.rand(size, device=DEVICE, dtype=torch.float32)
+    y = torch.rand(size, device=DEVICE, dtype=torch.float32)
+    quantiles = [0.5, 0.2, 0.8]
+    if provider == 'torch':
+        ms, min_ms, max_ms = triton.testing.do_bench(lambda: x + y, quantiles=quantiles)
+    if provider == 'triton':
+        ms, min_ms, max_ms = triton.testing.do_bench(lambda: add(x, y), quantiles=quantiles)
+    gbps = lambda ms: 3 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)
+    return gbps(ms), gbps(max_ms), gbps(min_ms)
+
+
+benchmark.run(print_data=True, show_plots=True)
+```
+
+The bandwidth formula `3 * numel * element_size` accounts for two reads (x, y) and one write (output). Both Triton and PyTorch should approach the device's peak memory bandwidth for large vectors.
+
+<Tip>
+  Pass `save_path='/path/to/results/'` to `benchmark.run(...)` to persist plots and raw CSV data to disk.
+</Tip>
+
+## Key concepts recap
+
+<CardGroup cols={2}>
+  <Card title="tl.program_id" icon="fingerprint">
+    Returns the index of the current program along a given grid axis. Use axis 0 for 1-D grids.
+  </Card>
+  <Card title="tl.arange" icon="list-ordered">
+    Produces a compile-time-known integer range `[0, n)`. Used to construct pointer offset vectors.
+  </Card>
+  <Card title="Masked load / store" icon="shield">
+    The `mask` argument to `tl.load` and `tl.store` prevents out-of-bounds accesses when the data size is not a multiple of `BLOCK_SIZE`.
+  </Card>
+  <Card title="tl.constexpr" icon="bolt">
+    Marks a parameter as a compile-time constant, enabling it as a shape value and triggering specialized code generation.
+  </Card>
+</CardGroup>

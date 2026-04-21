@@ -1,0 +1,225 @@
+---
+title: "Triton value semantics and type system reference"
+description: "How Triton handles block tensors, constexpr, pointer arithmetic, masking, broadcasting, type promotion, cache modifiers, and atomic operation ordering."
+---
+
+Triton's programming model is built on a small set of first principles: every kernel runs as many identical program instances in parallel, each instance operates on a *block* of data at a time, and the compiler infers how to vectorize, pipeline, and fuse operations within each block. This page explains the rules governing types, memory, and value semantics that determine how Triton programs are compiled and executed.
+
+## Block tensors, scalars, and constexpr
+
+Triton distinguishes three categories of values inside a kernel:
+
+- **Block tensors** (`tl.tensor`): N-dimensional arrays of a scalar dtype. These are the primary data type and map to groups of GPU registers.
+- **Scalars**: Runtime values that are not tensors — typically pointer base addresses or loop counters. These correspond to a single register value uniform across the program instance.
+- **`tl.constexpr`**: Values that are fixed at compile time. Arguments annotated `tl.constexpr` participate in kernel specialization: a new kernel binary is compiled for each distinct value seen. `tl.arange` bounds, tile sizes (`BLOCK_M`, `BLOCK_K`, etc.), and loop trip counts must be `constexpr` because the compiler needs them to determine register allocation.
+
+```python
+@triton.jit
+def kernel(ptr, N, BLOCK: tl.constexpr):
+    # BLOCK is a compile-time constant — its value is baked into the binary
+    # N is a runtime scalar — its value arrives via the kernel launch
+    offsets = tl.arange(0, BLOCK)   # valid: arange requires constexpr bounds
+    data = tl.load(ptr + offsets)
+```
+
+<Note>
+Arithmetic on `tl.constexpr` values stays compile-time. For example, `BLOCK // 2` where `BLOCK` is `constexpr` produces another `constexpr`, not a runtime integer.
+</Note>
+
+---
+
+## Pointer arithmetic and memory access
+
+Triton uses C-style pointer arithmetic. A pointer to element type `T` advances by `sizeof(T)` bytes per unit, matching how CUDA/PTX represents pointers.
+
+To access a contiguous block of `N` elements starting at `base_ptr + offset`:
+
+```python
+offsets = offset + tl.arange(0, BLOCK_SIZE)
+data = tl.load(ptr + offsets)           # loads BLOCK_SIZE elements
+tl.store(ptr + offsets, data * 2.0)     # stores BLOCK_SIZE elements
+```
+
+For 2-D tiled access, broadcast row and column index vectors to form a 2-D pointer tensor:
+
+```python
+row_offsets = (pid_m * BLOCK_M + tl.arange(0, BLOCK_M))[:, None]   # [BLOCK_M, 1]
+col_offsets = (pid_n * BLOCK_N + tl.arange(0, BLOCK_N))[None, :]   # [1, BLOCK_N]
+ptr_2d = base_ptr + row_offsets * stride_row + col_offsets          # [BLOCK_M, BLOCK_N]
+block = tl.load(ptr_2d)
+```
+
+For structured tiled iteration, `tl.make_tensor_descriptor` (or the deprecated `tl.make_block_ptr`) constructs an opaque block-pointer object that advances cleanly with `tl.advance`:
+
+```python
+desc = tl.make_tensor_descriptor(base_ptr, shape=[M, K], strides=[K, 1], block_shape=[BLOCK_M, BLOCK_K])
+for k in range(0, K, BLOCK_K):
+    tile = desc.load([m_offset, k])
+    # process tile...
+    # advance is not needed here since we load by explicit offset
+```
+
+---
+
+## Masking semantics
+
+The `mask` parameter of `tl.load` and `tl.store` is a tensor of `tl.int1` (boolean) values with the same shape as the pointer tensor.
+
+- **`mask=None`** (default): all lanes are active. Accessing an out-of-bounds address is undefined behavior.
+- **`mask=<tensor>`**: lanes where `mask == False` are *predicated off*. For loads, masked-off lanes return the value of `other` (default `0` cast to the element type). For stores, masked-off lanes perform no write.
+
+```python
+offsets = pid * BLOCK + tl.arange(0, BLOCK)
+mask = offsets < N          # guard against reading past the end of the array
+x = tl.load(ptr + offsets, mask=mask, other=0.0)
+```
+
+<Note>
+Passing `mask=None` when accessing the last tile of an array whose length is not a multiple of `BLOCK` is a common source of silent memory corruption. Always mask the last tile, or pad your arrays to a multiple of the tile size.
+</Note>
+
+For block pointers, out-of-bounds behavior is controlled by `boundary_check` (a tuple of dimensions to check) and `padding_option` (`"zero"` or `"nan"`), not by a mask tensor.
+
+---
+
+## Broadcasting rules
+
+Broadcasting in Triton follows NumPy semantics with one key constraint: all tensor shapes must be known at compile time (they are `constexpr`). The rules are:
+
+1. **Rank alignment**: If tensors have different ranks, the shorter shape is left-padded with `1`s. For example, shapes `(3, 4)` and `(5, 3, 4)` become `(1, 3, 4)` and `(5, 3, 4)`.
+2. **Dimension compatibility**: Two dimensions are compatible if they are equal, or if one of them is `1`. A dimension of `1` expands to match the other.
+
+```python
+row = tl.arange(0, N)               # shape [N]
+col = tl.arange(0, M)[:, None]      # shape [M, 1]
+grid = col + row[None, :]            # shape [M, N] — broadcast both
+```
+
+`tl.broadcast_to` expands a tensor to a target shape explicitly:
+
+```python
+bias = tl.load(bias_ptr + col_offsets)           # [BLOCK_N]
+bias = tl.broadcast_to(bias[None, :], (BLOCK_M, BLOCK_N))  # [BLOCK_M, BLOCK_N]
+```
+
+---
+
+## Type promotion
+
+Triton automatically promotes operand dtypes for binary operations (operator overloads and `tl.where`) using a hierarchy: `{bool} < {integral dtypes} < {floating-point dtypes}`.
+
+The promotion algorithm:
+
+1. **Kind first**: if one operand has a higher-kind dtype, the other is promoted to that dtype. `(int32, bfloat16) → bfloat16`.
+2. **Width**: among same-kind dtypes, the narrower type is widened. `(float32, float16) → float32`.
+3. **Prefer float16**: when two dtypes have equal width and both are floating-point but differ (e.g., `float16` vs `bfloat16`), both are promoted to `float16`.
+4. **Prefer unsigned**: when widths match and signedness differs, the signed type is promoted to unsigned. `(int32, uint32) → uint32`.
+
+**Scalars** (`tl.constexpr` values or Python literals) follow different rules: if the scalar's kind is equal or lower than the tensor's dtype kind, the scalar does not cause promotion. If the scalar's kind is higher, both are promoted to the smallest fitting dtype: `int32 < uint32 < int64 < uint64` for integers and `float32 < float64` for floats.
+
+```python
+x = tl.load(fp16_ptr + offsets)    # float16 tensor
+y = x + 1.0                        # scalar 1.0 is float → promotes to float32
+                                    # result: float32
+z = x + tl.constexpr(1)            # integer scalar, lower kind than float → no promotion
+                                    # result: float16
+```
+
+---
+
+## constexpr specialization and code generation
+
+When you call a `@triton.jit` kernel, Triton examines each argument:
+
+- **`constexpr` arguments** are inlined into the compiled binary. Changing the value of a `constexpr` argument triggers recompilation and caches a new binary variant. This is called *specialization*.
+- **Integer arguments** by default also trigger specialization per distinct value (for alignment and range analysis). Use `do_not_specialize` on `@triton.jit` to disable this for arguments that change frequently.
+- **Pointer arguments** are additionally specialized on their alignment (low bits of the address). Use `do_not_specialize_on_alignment` to suppress this.
+
+This means the kernel cache key includes the values of all `constexpr` arguments. A tile size `BLOCK_SIZE: tl.constexpr = 128` and `BLOCK_SIZE: tl.constexpr = 256` are *different kernels* with independent cache entries.
+
+```python
+# These two calls produce two compiled binaries:
+kernel[(grid_128,)](ptr, N, BLOCK_SIZE=128)
+kernel[(grid_256,)](ptr, N, BLOCK_SIZE=256)
+```
+
+---
+
+## Load and store cache modifiers
+
+Cache modifiers control the L1/L2 behavior of memory transactions. They are specified as string literals:
+
+### Load cache modifiers (`cache_modifier` on `tl.load`)
+
+| Modifier | Behavior |
+|---|---|
+| `""` | Default cache behavior |
+| `".ca"` | Cache at all levels (L1 + L2) |
+| `".cg"` | Cache at L2 and below only (bypass L1) |
+| `".cv"` | Do not cache; always fetch from DRAM |
+
+### Store cache modifiers (`cache_modifier` on `tl.store`)
+
+| Modifier | Behavior |
+|---|---|
+| `""` | Default |
+| `".wb"` | Write-back: update on eviction |
+| `".cg"` | Cache global: write to L2, bypass L1 |
+| `".cs"` | Cache streaming: evict as soon as possible (good for write-once data) |
+| `".wt"` | Write-through: write to DRAM immediately |
+
+### Eviction policy (`eviction_policy`)
+
+| Value | Meaning |
+|---|---|
+| `""` | Default |
+| `"evict_first"` | Prefer to evict this line early (streaming access) |
+| `"evict_last"` | Prefer to keep this line in cache (reuse expected) |
+
+```python
+# Streaming load — data not reused, keep L1 free
+a = tl.load(a_ptr + offsets, cache_modifier=".cg", eviction_policy="evict_first")
+# Reused accumulator — keep in cache
+acc = tl.load(acc_ptr + offsets, eviction_policy="evict_last")
+```
+
+---
+
+## Atomic operation semantics
+
+Atomic operations in Triton map to hardware atomic instructions (on CUDA, these become PTX `atom` or `red` operations). They are the only way to safely write to a memory location from multiple program instances simultaneously.
+
+All atomic operations accept:
+- `mask`: a `tl.int1` tensor — operations are predicated per lane.
+- `sem`: memory ordering semantic (`"relaxed"`, `"acquire"`, `"release"`, `"acq_rel"`).
+- `scope`: visibility scope (`"gpu"` for all SMs, `"cta"` for the current thread block).
+
+**Return value**: atomic operations return the *old* value at the memory location (before the operation), except `atomic_cas` which returns the old value and `atomic_and/or/xor/max/min` which may return `None` on some backends when the return value is unused.
+
+```python
+# One thread-safe histogram update per lane
+bin_idx = tl.load(data_ptr + offsets, mask=mask).to(tl.int32)
+tl.atomic_add(histogram_ptr + bin_idx, 1, mask=mask, sem="relaxed")
+```
+
+<Note>
+Avoid atomics in the critical path of compute-bound kernels — they serialize access to a shared memory location and can dramatically reduce throughput. For reductions, prefer `tl.reduce` which uses warp-level and block-level tree reduction without any atomic contention.
+</Note>
+
+---
+
+## Integer division: C semantics vs Python semantics
+
+Triton follows **C semantics** (truncation toward zero) for integer division (`//`) and modulo (`%`) when at least one operand is a runtime tensor. This differs from Python, which rounds toward negative infinity.
+
+```python
+# C semantics (Triton runtime tensors):
+x = tl.full([1], -7, tl.int32)
+y = tl.full([1], 2, tl.int32)
+assert x // y == -3   # truncates toward zero
+
+# Python semantics (constexpr, both scalars):
+assert (-7) // 2 == -4   # rounds toward -inf
+```
+
+This discrepancy only matters for division of negative numbers. For non-negative indices (the common case) the two semantics agree.

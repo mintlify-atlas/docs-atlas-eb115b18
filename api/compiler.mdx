@@ -1,0 +1,256 @@
+---
+title: "Triton Compiler API: AOT Compilation & Kernels"
+description: "Reference for triton.compiler — ahead-of-time kernel compilation, CompiledKernel attributes, CompilationError, and the full tt → ptx/cubin pipeline."
+---
+
+The `triton.compiler` module exposes Triton's ahead-of-time (AOT) compilation interface. While `@triton.jit` handles compilation transparently at launch time, `triton.compiler.compile` lets you compile a kernel to PTX, cubin, or any intermediate IR stage without a live GPU, produce portable artifacts, and inspect every representation the pipeline generates.
+
+## `triton.compiler.compile`
+
+```python
+from triton.compiler import compile, ASTSource
+from triton.backends.compiler import GPUTarget
+
+compiled = compile(src, target=None, options=None)
+```
+
+<ParamField path="src" type="ASTSource | str" required>
+  Either an `ASTSource` wrapping a `JITFunction`, or a filesystem path to an
+  IR file (`.ttir`, `.ttgir`, `.llir`, `.ptx`, `.amdgcn`).
+</ParamField>
+
+<ParamField path="target" type="GPUTarget | None">
+  The compilation target. When `None`, the target is detected from the active
+  driver (`driver.active.get_current_target()`). Pass an explicit
+  `GPUTarget` to compile without a live GPU.
+</ParamField>
+
+<ParamField path="options" type="dict | None">
+  Backend-specific compilation options (e.g. `num_warps`, `num_stages`,
+  `num_ctas`). Merged with options inferred from the source.
+</ParamField>
+
+**Returns** a `CompiledKernel` instance.
+
+### Signature parameter format
+
+The `signature` passed to `ASTSource` is a `dict` mapping each argument name to a dtype string:
+
+```python
+signature = {
+    "x_ptr":   "*fp32",   # pointer to float32
+    "y_ptr":   "*fp32",
+    "out_ptr": "*fp32",
+    "n":       "i32",     # 32-bit integer scalar
+    "BLOCK":   "constexpr",
+}
+```
+
+Supported dtype strings include `i1`, `i8`, `i16`, `i32`, `i64`, `u8`, `u16`,
+`u32`, `u64`, `fp16`, `bf16`, `fp32`, `fp64`, and pointer variants formed by
+prefixing `*` (e.g. `*fp16`). Use `*k<dtype>` for const-qualified pointers.
+
+### Compiling without a live GPU
+
+Provide an explicit `GPUTarget` to cross-compile on a CPU-only machine:
+
+```python
+from triton.backends.compiler import GPUTarget
+from triton.compiler import compile, ASTSource
+
+target = GPUTarget("cuda", arch=90, warp_size=32)  # Hopper / sm_90
+
+src = ASTSource(
+    fn=my_kernel,                    # a @triton.jit function
+    signature={"x": "*fp32", "n": "i32"},
+    constexprs={"BLOCK_SIZE": 1024},
+)
+
+compiled = compile(src, target=target, options={"num_warps": 4, "num_stages": 3})
+```
+
+---
+
+## `CompiledKernel`
+
+`CompiledKernel` is the object returned by `compile`. It carries all generated
+IR and binary artifacts as well as the kernel metadata produced during
+compilation.
+
+### `.asm` — assembly dictionary
+
+```python
+ptx_text  = compiled.asm["ptx"]    # PTX source string
+cubin_bin = compiled.asm["cubin"]  # CUBIN bytes
+ttir_text = compiled.asm["ttir"]   # Triton IR (MLIR)
+ttgir_text = compiled.asm["ttgir"] # TritonGPU IR (MLIR)
+llir_text = compiled.asm["llir"]   # LLVM IR
+sass_text = compiled.asm["sass"]   # SASS disassembly (lazily disassembled)
+```
+
+Keys present in `.asm` depend on the compilation target and which intermediate
+stages were cached. On AMD targets the binary is `"hsaco"` instead of
+`"cubin"`.
+
+### `.metadata`
+
+A `namedtuple` containing all fields written during compilation:
+
+| Field | Description |
+|---|---|
+| `name` | Kernel function name |
+| `target` | `GPUTarget(backend, arch, warp_size)` |
+| `num_warps` | Number of warps per block |
+| `num_stages` | Software pipeline stages |
+| `num_ctas` | Number of CTAs in a cluster |
+| `shared` | Shared memory bytes required |
+| `hash` | SHA-256 cache key |
+| `triton_version` | Triton version string |
+
+### `.name` and `.hash`
+
+```python
+print(compiled.name)   # e.g. "add_kernel"
+print(compiled.hash)   # hex SHA-256 of the full cache key
+```
+
+### Launching a `CompiledKernel` directly
+
+```python
+# grid subscript returns a callable runner
+compiled[grid](x, y, out, n, stream=stream)
+```
+
+---
+
+## Complete AOT example
+
+```python
+import torch
+import triton
+import triton.language as tl
+from triton.compiler import compile, ASTSource
+from triton.backends.compiler import GPUTarget
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    off = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = off < n
+    x = tl.load(x_ptr + off, mask=mask)
+    y = tl.load(y_ptr + off, mask=mask)
+    tl.store(out_ptr + off, x + y, mask=mask)
+
+# Compile ahead of time — no GPU needed for this step
+target = GPUTarget("cuda", arch=89, warp_size=32)  # Ada / sm_89
+src = ASTSource(
+    fn=add_kernel,
+    signature={"x_ptr": "*fp32", "y_ptr": "*fp32", "out_ptr": "*fp32", "n": "i32"},
+    constexprs={"BLOCK": 1024},
+)
+compiled = compile(src, target=target, options={"num_warps": 4, "num_stages": 3})
+
+print(compiled.asm["ptx"][:500])   # inspect the PTX
+
+# Launch on a real device
+n = 1024
+x = torch.randn(n, device="cuda")
+y = torch.randn(n, device="cuda")
+out = torch.empty(n, device="cuda")
+grid = (triton.cdiv(n, 1024),)
+compiled[grid](x, y, out, n)
+```
+
+---
+
+## `CompilationError`
+
+`CompilationError` is raised when Triton's frontend cannot translate Python source to Triton IR. It includes source-location information so you see the exact file and line that caused the failure.
+
+```python
+from triton.compiler import CompilationError
+
+try:
+    compiled = compile(src, target=target)
+except CompilationError as e:
+    print(e)  # includes filename:line context
+```
+
+<Note>
+Set `TRITON_FRONT_END_DEBUGGING=1` (or `triton.knobs.compilation.front_end_debugging = True`)
+to disable exception wrapping and see the raw Python traceback from the code generator.
+</Note>
+
+---
+
+## Compilation pipeline
+
+Triton lowers kernels through a sequence of IR representations before reaching the final binary. Each stage is stored in the cache directory under its extension.
+
+```
+Python AST
+   │  (triton.compiler.code_generator)
+   ▼
+ .ttir   — Triton IR (MLIR, dialect tt)
+   │  (TritonToTritonGPU conversion pass)
+   ▼
+ .ttgir  — TritonGPU IR (MLIR, dialect ttg)
+   │  (TritonGPUToLLVM conversion pass)
+   ▼
+ .llir   — LLVM IR
+   │  (ptxas / llc)
+   ▼
+ .ptx    — PTX assembly        (NVIDIA)
+ .amdgcn — GCN assembly        (AMD)
+   │
+   ▼
+ .cubin  — CUDA binary         (NVIDIA)
+ .hsaco  — HSA code object     (AMD)
+```
+
+<AccordionGroup>
+  <Accordion title="Inspecting each stage">
+    Set `TRITON_KERNEL_DUMP=1` and `TRITON_DUMP_DIR=/tmp/triton_dump` to write
+    every stage to disk:
+
+    ```bash
+    TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=/tmp/triton_dump python my_kernel.py
+    ls /tmp/triton_dump/
+    ```
+
+    To dump MLIR passes as they run, use `MLIR_ENABLE_DUMP=1`:
+
+    ```bash
+    MLIR_ENABLE_DUMP=1 python my_kernel.py 2>&1 | head -100
+    ```
+  </Accordion>
+  <Accordion title="Overriding a specific stage">
+    You can replace any IR stage with a hand-edited file:
+
+    ```bash
+    export TRITON_ALWAYS_COMPILE=1
+    export TRITON_KERNEL_DUMP=1
+    export TRITON_DUMP_DIR=/tmp/dump
+    export TRITON_KERNEL_OVERRIDE=1
+    export TRITON_OVERRIDE_DIR=/tmp/override
+    # 1. Run once to dump all stages to /tmp/dump/<hash>/
+    # 2. Copy the hash directory to /tmp/override/
+    # 3. Edit the .ttgir (or .ptx, etc.) file in /tmp/override/<hash>/
+    # 4. Run again — Triton uses your edited file
+    python my_kernel.py
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Other exports
+
+| Symbol | Description |
+|---|---|
+| `ASTSource` | Wraps a `JITFunction` for `compile()` |
+| `IRSource` | Wraps an on-disk IR file for `compile()` |
+| `make_backend` | Returns the `BaseBackend` for a given `GPUTarget` |
+| `get_cache_key` | Computes the cache key for a (source, backend, options) triple |
+| `max_shared_mem` | Returns the max shared memory for a device id |
+| `LazyDict` | Lazily-merged metadata dictionary used internally |

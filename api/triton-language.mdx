@@ -1,0 +1,561 @@
+---
+title: "triton.language — GPU kernel programming API"
+description: "Complete reference for triton.language (tl): program IDs, memory ops, tensor creation, math, reductions, atomics, random numbers, and type system."
+---
+
+The `triton.language` module (conventionally imported as `tl`) is the domain-specific language you write inside `@triton.jit` kernels. All functions in this module are *builtins* — they are intercepted by the Triton compiler and lowered to optimized GPU instructions rather than executed as ordinary Python. You should never call them from regular (non-JIT) Python code.
+
+```python
+import triton.language as tl
+```
+
+<AccordionGroup>
+
+  <Accordion title="Program control">
+
+    ### `tl.program_id`
+
+    ```python
+    tl.program_id(axis: int) -> int32
+    ```
+
+    Returns the index of the current program instance along the given launch-grid axis. `axis` must be `0`, `1`, or `2`.
+
+    ```python
+    pid = tl.program_id(0)            # row index in a 2D grid
+    pid_m, pid_n = tl.program_id(0), tl.program_id(1)
+    ```
+
+    ### `tl.num_programs`
+
+    ```python
+    tl.num_programs(axis: int) -> int32
+    ```
+
+    Returns the total number of program instances along the given launch-grid axis. Useful for computing strides in persistent-kernel patterns.
+
+    ```python
+    stride = tl.num_programs(0) * BLOCK_SIZE
+    ```
+
+  </Accordion>
+
+  <Accordion title="Memory operations">
+
+    ### `tl.load`
+
+    ```python
+    tl.load(
+        pointer,
+        mask=None,
+        other=None,
+        boundary_check=(),
+        padding_option="",
+        cache_modifier="",
+        eviction_policy="",
+        volatile=False,
+    )
+    ```
+
+    Loads a scalar or block of values from global memory.
+
+    - **Pointer tensor** (`pointer` is an N-D tensor of pointers): loads an element for each pointer. `mask` and `other` are broadcast to the pointer shape. Masked-off lanes return `other` (default 0).
+    - **Block pointer** (created by `tl.make_block_ptr` or `tl.make_tensor_descriptor`): loads the entire block. `boundary_check` and `padding_option` control out-of-bounds behavior.
+
+    <ParamField path="pointer" type="pointer | tensor[pointer]" required>
+      Memory addresses to read from.
+    </ParamField>
+    <ParamField path="mask" type="tensor[int1]">
+      Boolean mask. Elements where `mask == False` are not loaded; `other` is returned instead.
+    </ParamField>
+    <ParamField path="other" type="scalar | tensor">
+      Fill value for masked-off lanes. Implicitly cast to the element type of `pointer`.
+    </ParamField>
+    <ParamField path="boundary_check" type="tuple[int]">
+      For block pointers: dimensions to perform bounds checking on.
+    </ParamField>
+    <ParamField path="padding_option" type='""  |  "zero"  |  "nan"'>
+      Value used for out-of-bounds elements when `boundary_check` is active.
+    </ParamField>
+    <ParamField path="cache_modifier" type='""  |  ".ca"  |  ".cg"  |  ".cv"'>
+      NVIDIA PTX cache operator. `.ca` = cache at all levels, `.cg` = L2 and below only, `.cv` = do not cache.
+    </ParamField>
+    <ParamField path="eviction_policy" type='""  |  "evict_first"  |  "evict_last"'>
+      Hint to the cache replacement policy.
+    </ParamField>
+    <ParamField path="volatile" type="bool">
+      Emit a volatile load (prevents caching). Default: `False`.
+    </ParamField>
+
+    ### `tl.store`
+
+    ```python
+    tl.store(
+        pointer,
+        value,
+        mask=None,
+        boundary_check=(),
+        cache_modifier="",
+        eviction_policy="",
+    )
+    ```
+
+    Stores `value` into global memory at the addresses given by `pointer`. `value` is broadcast and cast to `pointer.dtype.element_ty`.
+
+    <ParamField path="cache_modifier" type='""  |  ".wb"  |  ".cg"  |  ".cs"  |  ".wt"'>
+      PTX write cache operator. `.wb` = write-back, `.cg` = cache global, `.cs` = cache streaming, `.wt` = write-through.
+    </ParamField>
+
+    ### `tl.make_block_ptr` *(deprecated)*
+
+    ```python
+    tl.make_block_ptr(base, shape, strides, offsets, block_shape, order)
+    ```
+
+    Creates a structured block pointer for tiled memory access. Prefer `tl.make_tensor_descriptor` on hardware that supports TMA.
+
+    ### `tl.make_tensor_descriptor`
+
+    ```python
+    tl.make_tensor_descriptor(base, shape, strides, block_shape, padding_option="zero")
+    ```
+
+    Creates a tensor descriptor. On NVIDIA Hopper (SM90+) this becomes a TMA descriptor backed by hardware. `base` must be 16-byte aligned; leading strides must be multiples of 16 bytes; the last stride must be 1.
+
+    ```python
+    desc = tl.make_tensor_descriptor(
+        x_ptr, shape=[M, N], strides=[N, 1], block_shape=[BLOCK_M, BLOCK_N]
+    )
+    block = desc.load([row_offset, col_offset])
+    ```
+
+    ### `tl.advance`
+
+    ```python
+    tl.advance(base, offsets) -> block_ptr
+    ```
+
+    Returns a new block pointer advanced by `offsets` along each dimension. Does **not** mutate `base` — you must assign the result.
+
+    ```python
+    ptr = tl.advance(ptr, (BLOCK_M, 0))
+    ```
+
+    ### Atomic operations
+
+    All atomic operations take an optional `mask` (boolean tensor), `sem` (memory ordering semantic, e.g. `"acq_rel"`), and `scope` (e.g. `"gpu"`).
+
+    | Function | Operation |
+    |---|---|
+    | `tl.atomic_add(ptr, val, mask)` | `*ptr += val`, returns old value |
+    | `tl.atomic_cas(ptr, cmp, val, mask)` | compare-and-swap |
+    | `tl.atomic_xchg(ptr, val, mask)` | exchange |
+    | `tl.atomic_max(ptr, val, mask)` | `*ptr = max(*ptr, val)` |
+    | `tl.atomic_min(ptr, val, mask)` | `*ptr = min(*ptr, val)` |
+    | `tl.atomic_and(ptr, val, mask)` | `*ptr &= val` |
+    | `tl.atomic_or(ptr, val, mask)` | `*ptr \|= val` |
+    | `tl.atomic_xor(ptr, val, mask)` | `*ptr ^= val` |
+
+    ```python
+    # Accumulate partial sums into a global counter
+    tl.atomic_add(counter_ptr, partial_sum, mask=valid)
+    ```
+
+  </Accordion>
+
+  <Accordion title="Tensor creation">
+
+    ### `tl.arange`
+
+    ```python
+    tl.arange(start: int32, end: int32) -> tensor[int32]
+    ```
+
+    Returns a 1-D tensor `[start, start+1, …, end-1]`. Both `start` and `end` must be powers of two, and `end - start ≤ TRITON_MAX_TENSOR_NUMEL`.
+
+    ```python
+    offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    ```
+
+    ### `tl.zeros`
+
+    ```python
+    tl.zeros(shape: tuple[int], dtype: tl.dtype) -> tensor
+    ```
+
+    Returns a zero-filled tensor with the given shape and dtype.
+
+    ### `tl.zeros_like`
+
+    ```python
+    tl.zeros_like(input: tensor) -> tensor
+    ```
+
+    Returns a zero-filled tensor with the same shape and dtype as `input`.
+
+    ### `tl.full`
+
+    ```python
+    tl.full(shape: tuple[int], value: scalar, dtype: tl.dtype) -> tensor
+    ```
+
+    Returns a tensor filled with a constant scalar `value`.
+
+    ```python
+    bias = tl.full((BLOCK_M, BLOCK_N), 0.0, tl.float32)
+    ```
+
+    ### `tl.broadcast_to`
+
+    ```python
+    tl.broadcast_to(input, *shape) -> tensor
+    ```
+
+    Broadcasts `input` to the given shape following NumPy broadcasting rules. Dimensions of size 1 are expanded to match the target shape.
+
+    ```python
+    row = tl.load(row_ptr + tl.arange(0, N))                 # [N]
+    mat = tl.broadcast_to(row[None, :], (M, N))              # [M, N]
+    ```
+
+  </Accordion>
+
+  <Accordion title="Linear algebra">
+
+    ### `tl.dot`
+
+    ```python
+    tl.dot(
+        input,
+        other,
+        acc=None,
+        input_precision=None,
+        allow_tf32=None,
+        max_num_imprecise_acc=None,
+        out_dtype=tl.float32,
+    ) -> tensor
+    ```
+
+    Matrix multiplication of two 2-D or 3-D tensors. For 3-D inputs the first dimension is the batch dimension. Supported input dtypes: `int8`, `float8_e5m2`, `float16`, `bfloat16`, `float32`.
+
+    <ParamField path="acc" type="tensor | None">
+      Optional accumulator — result is added to `acc` if provided.
+    </ParamField>
+    <ParamField path="input_precision" type='"tf32" | "tf32x3" | "ieee"'>
+      Precision mode for `float32 × float32`. Default on NVIDIA is `"tf32"` (faster but slightly lower precision). Use `"ieee"` for full IEEE correctness.
+    </ParamField>
+    <ParamField path="out_dtype" type="tl.dtype">
+      Output accumulator dtype. Default: `tl.float32`.
+    </ParamField>
+
+    ```python
+    acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
+    for k in range(0, K, BLOCK_K):
+        a = tl.load(a_ptr + ...)  # [BLOCK_M, BLOCK_K]
+        b = tl.load(b_ptr + ...)  # [BLOCK_K, BLOCK_N]
+        acc = tl.dot(a, b, acc=acc)
+    ```
+
+  </Accordion>
+
+  <Accordion title="Reduction operations">
+
+    ### `tl.reduce`
+
+    ```python
+    tl.reduce(input, axis, combine_fn, keep_dims=False) -> tensor
+    ```
+
+    General reduction along one axis using a user-supplied two-argument combine function. Triton generates efficient tree-reduction code.
+
+    ```python
+    @triton.jit
+    def _max_combine(a, b):
+        return tl.maximum(a, b)
+
+    row_max = tl.reduce(x, axis=1, combine_fn=_max_combine)
+    ```
+
+    ### `tl.associative_scan`
+
+    ```python
+    tl.associative_scan(input, axis, combine_fn, reverse=False) -> tensor
+    ```
+
+    Inclusive prefix scan (e.g., cumulative sum) using `combine_fn`. The result has the same shape as `input`.
+
+    ### High-level reductions
+
+    | Function | Description |
+    |---|---|
+    | `tl.sum(input, axis, keep_dims, dtype)` | Sum along axis |
+    | `tl.max(input, axis, return_indices, keep_dims)` | Maximum (optionally returns argmax) |
+    | `tl.min(input, axis, return_indices, keep_dims)` | Minimum (optionally returns argmin) |
+    | `tl.argmax(input, axis, tie_break_left, keep_dims)` | Index of maximum |
+    | `tl.argmin(input, axis, tie_break_left, keep_dims)` | Index of minimum |
+    | `tl.xor_sum(input, axis, keep_dims)` | XOR reduction (integers only) |
+
+    ```python
+    # Softmax numerator — subtract row maximum for numerical stability
+    x_max = tl.max(x, axis=1, keep_dims=True)
+    x = x - x_max
+    ```
+
+    ### `tl.softmax`
+
+    ```python
+    tl.softmax(x, dim=None, keep_dims=False, ieee_rounding=False) -> tensor
+    ```
+
+    Numerically stable softmax. Subtracts the maximum before computing exponentials.
+
+    ### `tl.sigmoid`
+
+    ```python
+    tl.sigmoid(x) -> tensor
+    ```
+
+    Element-wise sigmoid: `1 / (1 + exp(-x))`.
+
+  </Accordion>
+
+  <Accordion title="Scan and sort operations">
+
+    | Function | Description |
+    |---|---|
+    | `tl.cumsum(input, axis, reverse, dtype)` | Cumulative sum |
+    | `tl.cumprod(input, axis, reverse)` | Cumulative product |
+    | `tl.sort(x, dim, descending)` | Bitonic sort along last dim |
+    | `tl.topk(x, k, dim, descending)` | Top-k elements; `k` must be power of two |
+    | `tl.histogram(input, num_bins)` | Computes a histogram |
+    | `tl.gather(x, indices, axis)` | Gather elements by index |
+
+  </Accordion>
+
+  <Accordion title="Element-wise math">
+
+    All math functions require `float32` or `float64` inputs unless noted.
+
+    | Function | Description |
+    |---|---|
+    | `tl.exp(x)` | e^x |
+    | `tl.exp2(x)` | 2^x |
+    | `tl.log(x)` | Natural logarithm |
+    | `tl.log2(x)` | Base-2 logarithm |
+    | `tl.sqrt(x)` | Fast square root |
+    | `tl.sqrt_rn(x)` | IEEE-correct square root (`float32` only) |
+    | `tl.rsqrt(x)` | Reciprocal square root |
+    | `tl.cos(x)` | Cosine |
+    | `tl.sin(x)` | Sine |
+    | `tl.abs(x)` | Absolute value (all numeric types) |
+    | `tl.floor(x)` | Floor |
+    | `tl.ceil(x)` | Ceil |
+    | `tl.erf(x)` | Error function |
+    | `tl.fma(x, y, z)` | Fused multiply-add: `x*y + z` |
+    | `tl.fdiv(x, y, ieee_rounding)` | Fast division |
+    | `tl.div_rn(x, y)` | IEEE-correct division (`float32` only) |
+    | `tl.clamp(x, min, max)` | Clamp to `[min, max]` |
+    | `tl.maximum(x, y)` | Element-wise max (NaN-propagating) |
+    | `tl.minimum(x, y)` | Element-wise min (NaN-propagating) |
+    | `tl.umulhi(x, y)` | Upper 32 bits of 32-bit unsigned multiply |
+
+    ```python
+    # Approximate GELU activation
+    def gelu(x):
+        return x * tl.sigmoid(1.702 * x)
+    ```
+
+  </Accordion>
+
+  <Accordion title="Random number generation">
+
+    Triton uses the Philox counter-based PRNG. Each call takes a scalar `seed` and a tensor of integer `offset` values, making results fully reproducible and embarrassingly parallel.
+
+    ### `tl.rand`
+
+    ```python
+    tl.rand(seed, offset, n_rounds=10) -> tensor[float32]
+    ```
+
+    Uniform random floats in `[0, 1)`.
+
+    ### `tl.randn`
+
+    ```python
+    tl.randn(seed, offset, n_rounds=10) -> tensor[float32]
+    ```
+
+    Standard normal random floats using the Box-Muller transform.
+
+    ### `tl.randint`
+
+    ```python
+    tl.randint(seed, offset, n_rounds=10) -> tensor[int32]
+    ```
+
+    Uniform random integers.
+
+    ### `tl.philox`
+
+    ```python
+    tl.philox(seed, c0, c1, c2, c3, n_rounds=10) -> (c0, c1, c2, c3)
+    ```
+
+    Low-level Philox PRNG. Returns four counter tensors you can interpret as raw bits.
+
+    ```python
+    @triton.jit
+    def dropout_kernel(x_ptr, out_ptr, seed, N: tl.constexpr, p: tl.constexpr):
+        pid = tl.program_id(0)
+        offsets = pid * N + tl.arange(0, N)
+        x = tl.load(x_ptr + offsets)
+        keep = tl.rand(seed, offsets) > p
+        tl.store(out_ptr + offsets, tl.where(keep, x / (1 - p), 0.0))
+    ```
+
+  </Accordion>
+
+  <Accordion title="Type system">
+
+    ### Scalar dtypes
+
+    | Triton dtype | Description |
+    |---|---|
+    | `tl.float8e4nv` | 8-bit float, E4M3 (NVIDIA) |
+    | `tl.float8e4b8` | 8-bit float, E4M3 (AMD) |
+    | `tl.float8e5` | 8-bit float, E5M2 |
+    | `tl.float16` | IEEE 16-bit float |
+    | `tl.bfloat16` | Brain float 16 |
+    | `tl.float32` | IEEE 32-bit float |
+    | `tl.float64` | IEEE 64-bit float |
+    | `tl.int8` / `tl.uint8` | 8-bit signed/unsigned |
+    | `tl.int16` / `tl.uint16` | 16-bit signed/unsigned |
+    | `tl.int32` / `tl.uint32` | 32-bit signed/unsigned |
+    | `tl.int64` / `tl.uint64` | 64-bit signed/unsigned |
+    | `tl.int1` | Boolean / 1-bit integer |
+
+    ### `tl.constexpr`
+
+    A wrapper for compile-time constant values. Arguments annotated `arg: tl.constexpr` are specialized at compile time — a separate kernel variant is compiled for each distinct value. Arithmetic on `constexpr` values remains compile-time.
+
+    ```python
+    @triton.jit
+    def kernel(ptr, BLOCK: tl.constexpr):
+        # BLOCK is a compile-time constant — used in tl.arange requires this
+        offsets = tl.arange(0, BLOCK)
+    ```
+
+    ### `tl.dtype`
+
+    Base class for all Triton dtype objects. Use `tensor.dtype` to inspect the scalar element type of a tensor.
+
+    ### `tl.cast`
+
+    ```python
+    tl.cast(input, dtype, bitcast=False) -> tensor
+    ```
+
+    Converts `input` to `dtype`. With `bitcast=True`, reinterprets the bit pattern without conversion.
+
+    ### `tl.pointer_type` and `tl.const`
+
+    `tl.pointer_type(element_ty)` represents a pointer to elements of `element_ty`. Annotate a parameter with `tl.const` to mark the pointed-to data as read-only.
+
+  </Accordion>
+
+  <Accordion title="Compiler hints">
+
+    These functions communicate information about data layout and access patterns to the Triton compiler. They do not emit any instructions.
+
+    ### `tl.multiple_of`
+
+    ```python
+    tl.multiple_of(input, values) -> tensor
+    ```
+
+    Asserts that the values in `input` are all multiples of `values` (element-wise). Enables the compiler to generate more efficient address arithmetic.
+
+    ```python
+    offsets = tl.multiple_of(pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE), BLOCK_SIZE)
+    ```
+
+    ### `tl.max_contiguous`
+
+    ```python
+    tl.max_contiguous(input, values) -> tensor
+    ```
+
+    Asserts that `values[i]` consecutive elements along dimension `i` of `input` are stored contiguously in memory.
+
+    ### `tl.max_constancy`
+
+    ```python
+    tl.max_constancy(input, values) -> tensor
+    ```
+
+    Asserts that `values[i]` consecutive elements along dimension `i` of `input` have the same value (constant stride = 0).
+
+    ### `tl.assume`
+
+    ```python
+    tl.assume(cond)
+    ```
+
+    Tells the compiler to assume `cond` is always true. Use with care — violating the assumption is undefined behavior.
+
+  </Accordion>
+
+  <Accordion title="Debug utilities">
+
+    ### `tl.device_print`
+
+    ```python
+    tl.device_print(prefix: str, *args, hex=False)
+    ```
+
+    Prints from the GPU at runtime. Every thread that reaches this call prints one line: `prefix arg0 arg1 ...`. For large blocks, output can be voluminous — use a mask or `tl.program_id` guard.
+
+    ```python
+    if tl.program_id(0) == 0:
+        tl.device_print("offsets: ", offsets)
+    ```
+
+    ### `tl.device_assert`
+
+    ```python
+    tl.device_assert(cond, msg="", mask=None)
+    ```
+
+    Asserts `cond` on device. When the assertion fires, the kernel is aborted and `msg` is reported.
+
+    ### `tl.static_print`
+
+    ```python
+    tl.static_print(*args)
+    ```
+
+    Prints during kernel compilation (not at runtime). Arguments must be compile-time constants or types.
+
+    ### `tl.static_assert`
+
+    ```python
+    tl.static_assert(cond, msg="")
+    ```
+
+    Raises a compile-time error if `cond` is `False`. Used to validate `constexpr` parameters.
+
+    ```python
+    tl.static_assert(BLOCK_SIZE % 16 == 0, "BLOCK_SIZE must be a multiple of 16")
+    ```
+
+    ### `tl.debug_barrier`
+
+    ```python
+    tl.debug_barrier()
+    ```
+
+    Synchronizes all threads in the program. Primarily used to isolate memory ordering bugs during debugging.
+
+  </Accordion>
+
+</AccordionGroup>

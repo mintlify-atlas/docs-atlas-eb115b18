@@ -1,80 +1,203 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Quickstart: Write Your First Triton Kernel"
+description: "Write, launch, validate, and benchmark a GPU vector-addition kernel using @triton.jit—your first end-to-end Triton program in under five minutes."
 ---
 
-## Get started in three steps
+This page walks through writing a complete Triton kernel from scratch: a vector addition that adds two tensors element-wise on the GPU. Along the way you'll encounter every fundamental Triton concept—program IDs, blocked index ranges, masked memory operations, and the SPMD launch grid—before benchmarking the result against PyTorch.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- Triton installed (`pip install triton`) — see [Installation](/installation)
+- PyTorch installed with a CUDA or ROCm backend
+- A supported GPU (NVIDIA Compute Capability 8.0+ or AMD ROCm 6.2+)
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+## Define the kernel
 
-### Step 2: Deploy your changes
+A Triton kernel is a Python function decorated with `@triton.jit`. Inside the kernel you use `triton.language` (imported as `tl`) for all operations—there are no NumPy calls, no Python loops over elements, and no explicit thread management.
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+```python add_kernel.py
+import torch
+import triton
+import triton.language as tl
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+DEVICE = triton.runtime.driver.active.get_active_torch_device()
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
 
-### Step 3: Go live
+@triton.jit
+def add_kernel(
+    x_ptr,          # pointer to the first input vector
+    y_ptr,          # pointer to the second input vector
+    output_ptr,     # pointer to the output vector
+    n_elements,     # total number of elements
+    BLOCK_SIZE: tl.constexpr,  # elements per program instance (compile-time constant)
+):
+    # Each program instance handles one contiguous block of elements.
+    # tl.program_id(axis=0) returns this instance's index along the launch grid.
+    pid = tl.program_id(axis=0)
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    # Compute the range of element indices this instance owns.
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+
+    # Guard against out-of-bounds accesses when n_elements % BLOCK_SIZE != 0.
+    mask = offsets < n_elements
+
+    # Load from global memory (DRAM), masking out-of-range lanes.
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+
+    # Compute and store the result.
+    tl.store(output_ptr + offsets, x + y, mask=mask)
+```
+
+### Key concepts
+
+- **`tl.program_id(axis=0)`** — returns the index of this program instance in the 1-D launch grid. Think of it as the block index in CUDA.
+- **`tl.arange(0, BLOCK_SIZE)`** — produces a contiguous range `[0, 1, ..., BLOCK_SIZE-1]`. Adding `block_start` shifts it to this instance's slice of the array.
+- **`mask`** — when the vector length is not a multiple of `BLOCK_SIZE`, the last program instance would otherwise read and write past the end of the array. The mask suppresses those lanes.
+- **`tl.constexpr`** — `BLOCK_SIZE` must be a compile-time constant so Triton can use it as a tensor shape. Pass it as a keyword argument at the call site.
+
+## Launch the kernel
+
+Triton kernels are launched through a *grid*—a tuple (or callable returning a tuple) that specifies how many program instances run in parallel. The grid plays the same role as `<<<blocks, threads>>>` in CUDA.
+
+```python add_kernel.py
+def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    output = torch.empty_like(x)
+    n_elements = output.numel()
+
+    # A 1-D grid: one program instance per block of BLOCK_SIZE elements.
+    # triton.cdiv is ceiling division: ceil(n_elements / BLOCK_SIZE).
+    grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']),)
+
+    # Index the kernel with the grid to get a callable, then invoke it.
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+
+    # The kernel runs asynchronously. The output handle is valid immediately,
+    # but the computation may not have completed until you synchronize.
+    return output
+```
+
+<Note>
+  `torch.Tensor` objects are implicitly converted to pointers to their first element when passed to a `@triton.jit` kernel. You don't need to call `.data_ptr()` manually.
+</Note>
+
+## Validate against PyTorch
+
+Run the kernel and compare the result to `torch`'s native addition:
+
+```python validate.py
+torch.manual_seed(0)
+size = 98432
+
+x = torch.rand(size, device=DEVICE)
+y = torch.rand(size, device=DEVICE)
+
+output_torch  = x + y
+output_triton = add(x, y)
+
+max_diff = torch.max(torch.abs(output_torch - output_triton)).item()
+print(f"Max absolute difference: {max_diff}")
+# Expected: 0.0 (or machine epsilon for float32)
+```
+
+## Benchmark against PyTorch
+
+Triton ships a lightweight benchmarking utility that handles GPU warmup, timing, and percentile reporting. Decorate a function with `@triton.testing.perf_report` to compare providers across a range of input sizes:
+
+```python benchmark.py
+@triton.testing.perf_report(
+    triton.testing.Benchmark(
+        x_names=['size'],
+        x_vals=[2**i for i in range(12, 28)],
+        x_log=True,
+        line_arg='provider',
+        line_vals=['triton', 'torch'],
+        line_names=['Triton', 'Torch'],
+        styles=[('blue', '-'), ('green', '-')],
+        ylabel='GB/s',
+        plot_name='vector-add-performance',
+        args={},
+    )
+)
+def benchmark(size, provider):
+    x = torch.rand(size, device=DEVICE, dtype=torch.float32)
+    y = torch.rand(size, device=DEVICE, dtype=torch.float32)
+    quantiles = [0.5, 0.2, 0.8]
+
+    if provider == 'torch':
+        ms, min_ms, max_ms = triton.testing.do_bench(lambda: x + y, quantiles=quantiles)
+    if provider == 'triton':
+        ms, min_ms, max_ms = triton.testing.do_bench(lambda: add(x, y), quantiles=quantiles)
+
+    # Bandwidth: 3 tensors (x, y, output) x element size x 1e-9 bytes->GB
+    gbps = lambda ms: 3 * x.numel() * x.element_size() * 1e-9 / (ms * 1e-3)
+    return gbps(ms), gbps(max_ms), gbps(min_ms)
+
+
+benchmark.run(print_data=True, show_plots=True)
+```
+
+<Tip>
+  Pass `save_path='/path/to/results/'` to `benchmark.run(...)` to write the performance numbers and a plot to disk as CSV and PNG files.
+</Tip>
+
+## Complete file
+
+Putting it all together:
+
+```python 01-vector-add.py
+import torch
+import triton
+import triton.language as tl
+
+DEVICE = triton.runtime.driver.active.get_active_torch_device()
+
+
+@triton.jit
+def add_kernel(x_ptr, y_ptr, output_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
+    pid = tl.program_id(axis=0)
+    block_start = pid * BLOCK_SIZE
+    offsets = block_start + tl.arange(0, BLOCK_SIZE)
+    mask = offsets < n_elements
+    x = tl.load(x_ptr + offsets, mask=mask)
+    y = tl.load(y_ptr + offsets, mask=mask)
+    tl.store(output_ptr + offsets, x + y, mask=mask)
+
+
+def add(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    output = torch.empty_like(x)
+    n_elements = output.numel()
+    grid = lambda meta: (triton.cdiv(n_elements, meta['BLOCK_SIZE']),)
+    add_kernel[grid](x, y, output, n_elements, BLOCK_SIZE=1024)
+    return output
+
+
+# Validate
+torch.manual_seed(0)
+size = 98432
+x = torch.rand(size, device=DEVICE)
+y = torch.rand(size, device=DEVICE)
+output_torch  = x + y
+output_triton = add(x, y)
+print(f"Max difference: {torch.max(torch.abs(output_torch - output_triton)).item()}")
+```
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
+Vector addition is intentionally simple. The same patterns—program ID, blocked offsets, masked loads and stores—appear in every Triton kernel, from softmax to flash attention. The official tutorial series builds on this foundation:
 
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Fused softmax" icon="layer-group" href="/tutorials/fused-softmax">
+    Fuse a row-wise softmax into a single kernel pass to avoid extra memory round-trips.
+  </Card>
+  <Card title="Matrix multiplication" icon="table" href="/tutorials/matrix-multiplication">
+    Implement a high-performance GEMM using tiled accumulation and shared memory.
+  </Card>
+  <Card title="Autotuning" icon="sliders" href="/tutorials/autotuning">
+    Use `@triton.autotune` to search for the best block size and pipeline depth automatically.
+  </Card>
+  <Card title="Flash attention" icon="bolt" href="/tutorials/flash-attention">
+    Implement memory-efficient fused attention using online softmax normalization.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

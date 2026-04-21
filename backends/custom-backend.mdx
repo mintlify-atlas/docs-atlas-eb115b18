@@ -1,0 +1,321 @@
+---
+title: "Implementing a Custom Out-of-Tree Triton Backend"
+description: "Build and register a custom Triton backend by implementing BaseBackend and DriverBase, hooking into the compilation pipeline without forking the project."
+---
+
+Triton's backend system is designed for extensibility. You can target a new hardware architecture — or instrument an existing one — entirely from a separate Python package, without touching the Triton source tree. This page walks through the two abstract base classes you must implement, how to register your package via Python entry points, and how to introspect or modify the compilation pipeline at runtime.
+
+## Prerequisites
+
+Before writing a custom backend, read and understand:
+
+- `python/triton/backends/compiler.py` — defines `BaseBackend` and `GPUTarget`
+- `python/triton/backends/driver.py` — defines `DriverBase` and `GPUDriver`
+- `python/triton/backends/__init__.py` — backend discovery logic
+- `python/triton/runtime/driver.py` — active driver selection
+
+The built-in NVIDIA backend (`third_party/nvidia/backend/compiler.py` and `driver.py`) is the canonical reference implementation.
+
+## Package structure
+
+A minimal out-of-tree backend is a regular Python package with two mandatory modules:
+
+```
+my_triton_backend/
+├── pyproject.toml
+├── my_triton_backend/
+│   ├── __init__.py
+│   ├── compiler.py    # one concrete subclass of BaseBackend
+│   └── driver.py      # one concrete subclass of DriverBase
+```
+
+<Note>
+  Each module must contain **exactly one** concrete (non-abstract) subclass of
+  the respective base class. The discovery code raises a `RuntimeError` if it
+  finds zero or more than one.
+</Note>
+
+## Registering the backend
+
+Declare the backend entry point in your `pyproject.toml`:
+
+```toml
+[project.entry-points."triton.backends"]
+my_backend = "my_triton_backend"
+```
+
+The key (`my_backend`) becomes the backend's name. Users can select it with:
+
+```bash
+export TRITON_DEFAULT_BACKEND=my_backend
+```
+
+After installing your package (`pip install -e .`), running `python -c "import triton; print(triton.backends.backends)"` should list `my_backend`.
+
+## Implementing BaseBackend
+
+```python
+from triton.backends.compiler import BaseBackend, GPUTarget, Language
+from dataclasses import dataclass
+from typing import Dict
+from types import ModuleType
+
+
+@dataclass(frozen=True)
+class MyOptions:
+    num_warps: int = 4
+    num_stages: int = 2
+    arch: str = "my_arch_v1"
+
+    def hash(self):
+        import hashlib
+        key = "_".join(f"{k}-{v}" for k, v in self.__dict__.items())
+        return hashlib.sha256(key.encode()).hexdigest()
+
+
+class MyBackend(BaseBackend):
+
+    @staticmethod
+    def supports_target(target: GPUTarget) -> bool:
+        # Return True only for your hardware's backend string.
+        return target.backend == "my_backend"
+
+    def hash(self) -> str:
+        # Encode the compiler toolchain version so cache entries are
+        # invalidated when the backend is updated.
+        return f"my_backend-1.0-{self.target.arch}"
+
+    def parse_options(self, opts: dict) -> MyOptions:
+        filtered = {k: opts[k] for k in MyOptions.__dataclass_fields__ if k in opts}
+        return MyOptions(**filtered)
+
+    def add_stages(self, stages: dict, options: MyOptions, language) -> None:
+        if language == Language.TRITON:
+            stages["ttir"] = lambda src, meta: self._make_ttir(src, meta, options)
+            stages["ttgir"] = lambda src, meta: self._make_ttgir(src, meta, options)
+        stages["llir"] = lambda src, meta: self._make_llir(src, meta, options)
+        stages["my_asm"] = lambda src, meta: self._make_asm(src, meta, options)
+        stages["my_binary"] = lambda src, meta: self._make_binary(src, meta, options)
+
+        # Call the inspection hook if one is registered (see below).
+        from triton import knobs
+        if knobs.runtime.add_stages_inspection_hook is not None:
+            knobs.runtime.add_stages_inspection_hook(
+                self, stages, options, language, None
+            )
+
+    def load_dialects(self, context):
+        # Register any MLIR dialects your passes need.
+        pass
+
+    def get_module_map(self) -> Dict[str, ModuleType]:
+        # Map abstract module names to device-specific implementations.
+        return {}
+
+    # ---- private helpers ----
+
+    def _make_ttir(self, src, metadata, options):
+        from triton._C.libtriton import ir, passes
+        pm = ir.pass_manager(src.context)
+        passes.common.add_inliner(pm)
+        passes.common.add_canonicalizer(pm)
+        passes.ttir.add_combine(pm)
+        passes.common.add_cse(pm)
+        pm.run(src, "make_ttir")
+        return src
+
+    def _make_ttgir(self, src, metadata, options):
+        from triton._C.libtriton import ir, passes
+        pm = ir.pass_manager(src.context)
+        passes.ttir.add_convert_to_ttgpuir(
+            pm, f"my_backend:{options.arch}", options.num_warps, 32, 1
+        )
+        passes.ttgpuir.add_coalesce(pm)
+        passes.ttgpuir.add_remove_layout_conversions(pm)
+        pm.run(src, "make_ttgir")
+        return src
+
+    def _make_llir(self, src, metadata, options):
+        # Lower to LLVM IR and run O3 optimisations.
+        from triton._C.libtriton import ir, passes, llvm
+        pm = ir.pass_manager(src.context)
+        passes.convert.add_scf_to_cf(pm)
+        pm.run(src, "make_llir")
+        llvm.init_targets()
+        context = llvm.context()
+        llvm_mod = llvm.to_module(src, context)
+        llvm.optimize_module(llvm_mod, llvm.OPTIMIZE_O3)
+        metadata["shared"] = src.get_int_attr("ttg.shared")
+        return str(llvm_mod)
+
+    def _make_asm(self, src, metadata, options):
+        # Translate LLVM IR text to target assembly.
+        # Return a string.
+        raise NotImplementedError
+
+    def _make_binary(self, src, metadata, options):
+        # Assemble/link to a loadable binary.
+        # Return bytes — this is the object executed by the launcher.
+        raise NotImplementedError
+```
+
+## Implementing DriverBase
+
+```python
+from triton.backends.compiler import GPUTarget
+from triton.backends.driver import DriverBase
+
+
+class MyDriver(DriverBase):
+
+    @classmethod
+    def is_active(cls) -> bool:
+        # Probe whether your hardware is present and accessible.
+        try:
+            import my_hardware_sdk
+            return my_hardware_sdk.device_count() > 0
+        except ImportError:
+            return False
+
+    def get_current_target(self) -> GPUTarget:
+        # Return a GPUTarget that describes the active device.
+        return GPUTarget(backend="my_backend", arch="my_arch_v1", warp_size=32)
+
+    def get_active_torch_device(self):
+        import torch
+        return torch.device("my_backend", 0)
+
+    def map_python_to_cpp_type(self, ty: str) -> str:
+        type_map = {
+            "i32": "int32_t",
+            "i64": "int64_t",
+            "fp32": "float",
+            "fp64": "double",
+        }
+        if ty.startswith("*"):
+            return "void*"
+        return type_map.get(ty, "uint64_t")
+
+    def get_benchmarker(self):
+        from triton.testing import do_bench
+        return do_bench
+```
+
+## Inspecting and modifying the pipeline at runtime
+
+Triton exposes a hook that fires at the end of every `add_stages` call, regardless of which backend is active. Set it before importing or compiling any kernel:
+
+```python
+import triton
+import triton.knobs as knobs
+
+
+def inspect_stages(backend, stages, options, language, capability):
+    print(f"[hook] backend={type(backend).__name__}  stages={list(stages.keys())}")
+    # You can wrap, replace, or insert stages here.
+    # For example, log IR at a specific stage:
+    original_llir = stages.get("llir")
+    if original_llir:
+        def logging_llir(src, metadata):
+            result = original_llir(src, metadata)
+            with open("/tmp/last_llir.txt", "w") as f:
+                f.write(result if isinstance(result, str) else "<bytes>")
+            return result
+        stages["llir"] = logging_llir
+
+
+knobs.runtime.add_stages_inspection_hook = inspect_stages
+```
+
+<Tip>
+  The hook receives a mutable `stages` dict. Replacing a value changes the
+  stage for that compilation only; the next kernel compilation calls
+  `add_stages` fresh, so you must reinstall the hook each session or set it
+  once at module level.
+</Tip>
+
+### Inserting a pass into an existing stage
+
+A common use case is adding a custom MLIR pass to an existing backend without forking it:
+
+```python
+import triton.knobs as knobs
+from triton._C.libtriton import ir
+
+
+def add_my_pass(backend, stages, options, language, capability):
+    original_ttgir = stages.get("ttgir")
+    if original_ttgir is None:
+        return
+
+    def patched_ttgir(src, metadata):
+        mod = original_ttgir(src, metadata)
+        # Run your own pass manager on the already-processed module.
+        pm = ir.pass_manager(mod.context)
+        # my_dialect.passes.add_my_custom_pass(pm)
+        pm.run(mod, "my_custom_pass")
+        return mod
+
+    stages["ttgir"] = patched_ttgir
+
+
+knobs.runtime.add_stages_inspection_hook = add_my_pass
+```
+
+### Kernel override workflow
+
+For rapid iteration without rebuilding, dump all stage outputs and replace individual files:
+
+```bash
+export TRITON_ALWAYS_COMPILE=1
+export TRITON_KERNEL_DUMP=1
+export TRITON_DUMP_DIR=/tmp/dump
+export TRITON_KERNEL_OVERRIDE=1
+export TRITON_OVERRIDE_DIR=/tmp/override
+
+# Step 1: run the kernel once — all stage IRs land in /tmp/dump/<hash>/
+# Step 2: cp -r /tmp/dump/<hash> /tmp/override/<hash>
+# Step 3: delete stages you don't want to override; edit the one you do
+# Step 4: run the kernel again — Triton loads your modified IR
+```
+
+## GPUTarget fields
+
+Your `get_current_target` implementation must return a `GPUTarget`:
+
+| Field | Type | Description |
+|---|---|---|
+| `backend` | `str` | Must match `BaseBackend.supports_target` check (e.g., `"cuda"`, `"hip"`) |
+| `arch` | `int` or `str` | Architecture identifier passed to compilation options |
+| `warp_size` | `int` | Number of threads per warp/wavefront |
+
+## Backend discovery checklist
+
+<Steps>
+  <Step title="Create the package">
+    Implement `MyBackend(BaseBackend)` in `compiler.py` and
+    `MyDriver(DriverBase)` in `driver.py`. Each file must contain exactly one
+    concrete subclass.
+  </Step>
+  <Step title="Declare the entry point">
+    Add the `triton.backends` entry point to `pyproject.toml` with your chosen
+    backend name as the key.
+  </Step>
+  <Step title="Install the package">
+    ```bash
+    pip install -e /path/to/my_triton_backend
+    ```
+  </Step>
+  <Step title="Verify discovery">
+    ```python
+    from triton.backends import backends
+    print(backends.keys())   # should include your backend name
+    ```
+  </Step>
+  <Step title="Run a kernel">
+    ```bash
+    export TRITON_DEFAULT_BACKEND=my_backend
+    python my_kernel_test.py
+    ```
+  </Step>
+</Steps>

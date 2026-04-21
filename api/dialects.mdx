@@ -1,0 +1,361 @@
+---
+title: "Triton MLIR Dialects: tt, ttg, and TritonNvidiaGPU"
+description: "Reference for Triton's MLIR dialect hierarchy — the tt, ttg, and ttng dialects, layout encodings, key ops, and how to read IR dump output."
+---
+
+Triton compiles GPU kernels through a sequence of MLIR dialects, each adding progressively more hardware-specific information. Understanding these dialects is essential for debugging performance issues, writing custom compiler passes, or reading the output of `MLIR_ENABLE_DUMP`. The three main dialects are the core **Triton dialect** (`tt`), the GPU-targeting **TritonGPU dialect** (`ttg`), and the NVIDIA-specific **TritonNvidiaGPU dialect** (`ttng`).
+
+---
+
+## Lowering pipeline overview
+
+```
+@triton.jit Python source
+        │
+        ▼  (triton.compiler.code_generator)
+  .ttir  —  Triton IR  (tt dialect)
+        │
+        ▼  (convert-triton-to-tritongpu, various optimization passes)
+  .ttgir —  TritonGPU IR  (ttg dialect)
+        │
+        ▼  (convert-tritongpu-to-llvm)
+  .llir  —  LLVM IR
+        │
+        ▼  (ptxas)           ▼  (llc / lld)
+  .ptx  — PTX assembly      .amdgcn — GCN assembly
+        │
+        ▼
+  .cubin — CUDA binary       .hsaco — HSA code object
+```
+
+To see the IR at every stage, run:
+
+```bash
+MLIR_ENABLE_DUMP=1 python my_kernel.py 2>&1 | less
+```
+
+Or dump to a directory:
+
+```bash
+TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=/tmp/dump python my_kernel.py
+```
+
+---
+
+## Triton Dialect (`tt`)
+
+The `tt` dialect is the frontend IR: it is hardware-agnostic and directly
+reflects the structure of your `@triton.jit` kernel. At this level all tensors
+are unranked with respect to GPU thread/warp assignments — there are no layout
+encodings yet.
+
+### Module-level ops
+
+| Op | Description |
+|---|---|
+| `tt.func` | A Triton kernel function (entry point) |
+| `tt.call` | Call to another `tt.func` |
+| `tt.return` | Return from a `tt.func` |
+
+### Memory ops
+
+| Op | Description |
+|---|---|
+| `tt.load` | Load a tensor from a pointer (or tensor of pointers) |
+| `tt.store` | Store a tensor to a pointer (or tensor of pointers) |
+| `tt.atomic_rmw` | Atomic read-modify-write (add, max, min, and, or, xor, xchg, …) |
+| `tt.atomic_cas` | Atomic compare-and-swap |
+| `tt.addptr` | Pointer arithmetic: `ptr + offset` |
+
+### Shape & broadcast ops
+
+| Op | Description |
+|---|---|
+| `tt.make_range` | Create a 1-D tensor `[start, start+1, …, end-1]` |
+| `tt.splat` | Broadcast a scalar to a tensor shape |
+| `tt.broadcast` | Broadcast a tensor to a larger shape |
+| `tt.reshape` | Reshape a tensor (no data movement) |
+| `tt.expand_dims` | Insert a size-1 dimension |
+| `tt.trans` | Transpose a tensor |
+| `tt.cat` | Concatenate two tensors along axis 0 |
+
+### Compute ops
+
+| Op | Description |
+|---|---|
+| `tt.dot` | Matrix multiplication: `D = A × B + C` |
+| `tt.reduce` | Reduce along one dimension (sum, max, min, …) |
+| `tt.scan` | Scan (prefix-sum) along one dimension |
+| `tt.elementwise_inline_asm` | Inline PTX/GCN for a single element |
+| `tt.fp_to_fp` | Float-to-float cast with rounding modes (includes fp8) |
+| `tt.int_to_ptr` | Cast `i64` to a pointer type |
+| `tt.ptr_to_int` | Cast a pointer type to `i64` |
+
+### Example TTIR snippet
+
+```mlir
+// from MLIR_ENABLE_DUMP output
+module {
+  tt.func public @add_kernel(%arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>,
+                              %arg2: !tt.ptr<f32>, %arg3: i32)
+      attributes {noinline = false} {
+    %c1024_i32 = arith.constant 1024 : i32
+    %0 = tt.get_program_id x : i32
+    %1 = arith.muli %0, %c1024_i32 : i32
+    %2 = tt.make_range {end = 1024 : i32, start = 0 : i32} : tensor<1024xi32>
+    %3 = tt.splat %1 : i32 -> tensor<1024xi32>
+    %4 = arith.addi %3, %2 : tensor<1024xi32>
+    %5 = tt.splat %arg3 : i32 -> tensor<1024xi32>
+    %6 = arith.cmpi slt, %4, %5 : tensor<1024xi32>
+    %7 = tt.splat %arg0 : !tt.ptr<f32> -> tensor<1024x!tt.ptr<f32>>
+    %8 = tt.addptr %7, %4 : tensor<1024x!tt.ptr<f32>>, tensor<1024xi32>
+    %9 = tt.load %8, %6 : tensor<1024x!tt.ptr<f32>>
+    // ...
+    tt.return
+  }
+}
+```
+
+---
+
+## TritonGPU Dialect (`ttg`)
+
+After the `tt` dialect, Triton's optimizer applies layout assignments and
+GPU-specific transformations. The result is `ttg` IR, where every tensor type
+carries an **encoding attribute** that describes how its elements are
+distributed across GPU threads.
+
+### Layout encoding attributes
+
+Layout encodings appear in type annotations as `#ttg.<encoding>`. The most
+important ones are:
+
+<AccordionGroup>
+  <Accordion title="blocked — distributed across warps">
+    `#ttg.blocked<{sizePerThread, threadsPerWarp, warpsPerCTA, order}>`
+
+    The default encoding for most operands. Tiles the tensor across threads,
+    warps, and CTAs in a regular blocked pattern. `sizePerThread` is the
+    number of contiguous elements each thread owns per dimension. `order`
+    lists dimensions from fastest-varying to slowest.
+
+    ```mlir
+    tensor<128x64xf32, #ttg.blocked<{
+      sizePerThread = [1, 4],
+      threadsPerWarp = [8, 4],
+      warpsPerCTA = [4, 1],
+      order = [1, 0]
+    }>>
+    ```
+  </Accordion>
+
+  <Accordion title="slice — collapsed dimension">
+    `#ttg.slice<{dim, parent}>`
+
+    Represents a 1-D slice of a higher-dimensional encoding: dimension `dim`
+    has been reduced or removed. Used for index tensors passed to `tt.reduce`
+    and similar ops.
+  </Accordion>
+
+  <Accordion title="mma / nvidia_mma — tensor core layout (NVIDIA)">
+    `#ttg.nvidia_mma<{versionMajor, versionMinor, warpsPerCTA, instrShape}>`
+
+    Describes the layout produced and consumed by NVIDIA tensor core
+    instructions (WMMA / MMA). Applied to the output of `tt.dot` after
+    layout assignment.
+  </Accordion>
+
+  <Accordion title="swizzled_shared / linear_shared — shared memory">
+    `#ttg.swizzled_shared<{vec, perPhase, maxPhase, order}>`  
+    `#ttg.linear_shared<{...}>`
+
+    Encodings for tensors that live in shared memory (`ttg.memdesc`). Swizzled
+    shared uses XOR-based swizzling to avoid bank conflicts during matrix
+    loads.
+  </Accordion>
+
+  <Accordion title="dot_operand — pre-loaded MMA operand">
+    `#ttg.dot_op<{opIdx, parent, kWidth}>`
+
+    Encodes a tensor that has been formatted for consumption by a specific
+    MMA operand (A=0 or B=1). Applied during the shared-memory prefetch
+    optimization.
+  </Accordion>
+</AccordionGroup>
+
+### Key `ttg` ops
+
+| Op | Description |
+|---|---|
+| `ttg.convert_layout` | Change a tensor's layout encoding without altering values |
+| `ttg.local_alloc` | Allocate a shared-memory buffer (`ttg.memdesc`) |
+| `ttg.local_store` | Write a tensor to a shared-memory buffer |
+| `ttg.local_load` | Read a tensor from a shared-memory buffer |
+| `ttg.memdesc_subview` | Create a sub-view of a shared-memory descriptor |
+| `ttg.async_copy_global_to_local` | Asynchronous global→shared copy (sm_80+) |
+| `ttg.async_commit_group` | Close the current async-copy batch |
+| `ttg.async_wait` | Wait until ≤ N async-copy groups remain outstanding |
+| `ttg.local_barrier` | Synchronize threads within a CTA (shared memory fence) |
+| `ttg.warp_specialize` | Mark a region for warp-specialization |
+| `ttg.warp_specialize_partitions` | Define the specialized warp partitions |
+
+### Example TTGIR snippet
+
+```mlir
+#blocked = #ttg.blocked<{sizePerThread = [1, 4], threadsPerWarp = [4, 8],
+                          warpsPerCTA = [4, 1], order = [1, 0]}>
+#shared  = #ttg.swizzled_shared<{vec = 4, perPhase = 2, maxPhase = 4,
+                                  order = [1, 0]}>
+module attributes {"ttg.num-warps" = 4 : i32, "ttg.num-ctas" = 1 : i32} {
+  tt.func public @matmul_kernel(%a_ptr: !tt.ptr<f16>, ...) {
+    %a_shared = ttg.local_alloc : () -> !ttg.memdesc<64x32xf16, #shared>
+    %a_tile   = tt.load %a_ptrs : tensor<64x32x!tt.ptr<f16>, #blocked>
+    ttg.local_store %a_tile, %a_shared : tensor<64x32xf16, #blocked>
+                                       -> !ttg.memdesc<64x32xf16, #shared>
+    // ...
+    tt.return
+  }
+}
+```
+
+---
+
+## TritonNvidiaGPU Dialect (`ttng`)
+
+The `ttng` dialect extends `ttg` with NVIDIA-specific hardware features that
+require special treatment beyond what the generic GPU dialect expresses.
+
+### Key ops and concepts
+
+<AccordionGroup>
+  <Accordion title="Warp-group matrix multiply-accumulate (WGMMA)">
+    WGMMA instructions operate across an entire warp group (128 threads on
+    Hopper). The `ttng` dialect introduces `ttng.warp_group_dot` to represent
+    these ops and manages the tensor memory (tmem) allocations they require.
+
+    | Op | Description |
+    |---|---|
+    | `ttng.warp_group_dot` | Warp-group matrix multiply-accumulate |
+    | `ttng.warp_group_dot_wait` | Wait for a warp-group MMA to complete |
+  </Accordion>
+
+  <Accordion title="Tensor memory (tmem) — Blackwell">
+    NVIDIA Blackwell GPUs introduce a new on-chip tensor memory. The `ttng`
+    dialect provides dedicated ops for it:
+
+    | Op | Description |
+    |---|---|
+    | `ttng.tmem_alloc` | Allocate tensor memory |
+    | `ttng.tmem_store` | Write to tensor memory |
+    | `ttng.tmem_load` | Read from tensor memory |
+    | `ttng.tmem_copy_tma_to_tmem` | Async TMA copy directly into tmem |
+  </Accordion>
+
+  <Accordion title="TMA (Tensor Memory Accelerator) ops">
+    Hopper/Blackwell TMA loads bypass L1 and use hardware-managed address
+    computation:
+
+    | Op | Description |
+    |---|---|
+    | `ttng.async_tma_copy_global_to_local` | Async TMA global→shared copy |
+    | `ttng.async_tma_copy_local_to_global` | Async TMA shared→global (stores) |
+    | `ttng.async_tma_gather` | Gather variant of TMA copy |
+    | `ttng.fence_async_shared` | Proxy fence for async shared memory ops |
+    | `ttng.init_barrier` | Initialize an mbarrier |
+    | `ttng.wait_barrier` | Wait on an mbarrier |
+  </Accordion>
+
+  <Accordion title="Cluster ops (sm_90+)">
+    Cooperative Thread Array (CTA) clusters allow warps in different CTAs to
+    communicate via shared memory directly:
+
+    | Op | Description |
+    |---|---|
+    | `ttng.cluster_arrive` | Signal that this CTA has reached the cluster barrier |
+    | `ttng.cluster_wait` | Wait until all CTAs in the cluster have arrived |
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Reading IR dump output
+
+When you run `MLIR_ENABLE_DUMP=1`, Triton prints the IR before each pass
+along with a header line like:
+
+```
+// -----// IR Dump Before Triton::CoalescePass (triton-coalesce) //----- //
+```
+
+### Tips for navigating the dump
+
+<AccordionGroup>
+  <Accordion title="Find the pass that changes behavior">
+    Pipe the dump through `grep` to isolate specific op names:
+
+    ```bash
+    MLIR_ENABLE_DUMP=1 python my_kernel.py 2>&1 | grep -A 5 "convert_layout"
+    ```
+  </Accordion>
+
+  <Accordion title="Dump only a specific kernel">
+    Set `MLIR_ENABLE_DUMP=<kernel_name>` to avoid noise from other kernels:
+
+    ```bash
+    MLIR_ENABLE_DUMP=add_kernel python my_kernel.py 2>&1 | less
+    ```
+  </Accordion>
+
+  <Accordion title="Write IR stages to individual files">
+    Use `TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=/tmp/dump` to get one file per
+    stage rather than a single interleaved stream:
+
+    ```bash
+    TRITON_KERNEL_DUMP=1 TRITON_DUMP_DIR=/tmp/dump python my_kernel.py
+    cat /tmp/dump/<hash>/add_kernel.ttir
+    cat /tmp/dump/<hash>/add_kernel.ttgir
+    cat /tmp/dump/<hash>/add_kernel.ptx
+    ```
+  </Accordion>
+
+  <Accordion title="Understand layout encoding annotations">
+    In the TTGIR dump, every tensor type includes its encoding in angle
+    brackets:
+
+    ```mlir
+    // #blocked = #ttg.blocked<{...}>  — defined at the top of the module
+    %0 = tt.load %ptrs : tensor<128xf32, #blocked>
+    ```
+
+    The `#blocked` alias is declared at the top of the module. Look there
+    first to decode the encoding parameters.
+  </Accordion>
+
+  <Accordion title="Reproduce a compiler crash locally">
+    If a pass crashes, Triton (when `TRITON_REPRODUCER_PATH` is set) writes a
+    self-contained MLIR file that can be replayed without Python or a GPU:
+
+    ```bash
+    TRITON_REPRODUCER_PATH=/tmp/crash.mlir python my_kernel.py
+    # Now reproduce:
+    triton-opt /tmp/crash.mlir --run-reproducer
+    ```
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Dialect namespace summary
+
+| Prefix | Dialect | Stage |
+|---|---|---|
+| `tt` | Triton | `.ttir` — frontend IR |
+| `ttg` | TritonGPU | `.ttgir` — GPU layout IR |
+| `ttng` | TritonNvidiaGPU | `.ttgir` (NVIDIA path) — NVIDIA-specific ops |
+| `ttgl` | Gluon | experimental warp-specialization frontend |
+
+<Warning>
+The `ttng` dialect ops are generated only for NVIDIA targets. AMD kernels use
+`ttg` ops together with AMD-specific lowering passes, and the binary stage is
+`.hsaco` rather than `.cubin`.
+</Warning>

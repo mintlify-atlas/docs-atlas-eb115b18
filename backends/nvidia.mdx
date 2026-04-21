@@ -1,0 +1,200 @@
+---
+title: "NVIDIA CUDA Backend: PTX Generation & Tensor Cores"
+description: "Configure and optimise Triton kernels for NVIDIA Ampere, Hopper, and Blackwell GPUs, from PTX generation to wgmma tensor core selection."
+---
+
+The NVIDIA backend compiles Triton GPU IR to PTX using LLVM's NVPTX target, then assembles the PTX to a cubin binary with `ptxas`. The entire pipeline is transparent: you can dump, inspect, and override every intermediate representation. This page covers supported hardware, compiler stages, tensor-core selection, and the knobs available for advanced tuning.
+
+## Supported hardware
+
+Triton requires Compute Capability (CC) 8.0 or higher. CC is expressed as a two-digit integer — `80` for Ampere, `90` for Hopper, `100` for Blackwell.
+
+| Generation | CC | Example GPUs |
+|---|---|---|
+| Ampere | 80 | A100, A30, A10 |
+| Ada Lovelace | 89 | RTX 4090, RTX 4080, L40 |
+| Hopper | 90 | H100, H200 |
+| Blackwell | 100 | B100, B200 |
+
+<Warning>
+  GPUs with CC below 8.0 (Volta, Turing) are not supported. Triton relies on
+  warp-level matrix instructions (`mma`/`wgmma`/`tcgen05`) that are only
+  available from Ampere onward.
+</Warning>
+
+## CUDA version requirements
+
+Triton discovers `ptxas` from the CUDA toolkit on the host. The minimum supported CUDA version is 10.0; in practice, kernels using Hopper or Blackwell-specific features require CUDA 12.x.
+
+<Tip>
+  Run `ptxas --version` to confirm the version Triton will use. The PTX ISA
+  version is capped at the maximum supported by the detected CUDA driver and by
+  the LLVM version bundled with Triton.
+</Tip>
+
+## Compilation stages
+
+The NVIDIA backend registers five ordered stages via `CUDABackend.add_stages`:
+
+<Steps>
+  <Step title="ttir — Triton IR">
+    Runs the shared frontend passes: inlining, canonicalization, CSE, broadcast
+    reordering, and loop unrolling. On CC ≥ 90 (Hopper+), tensor descriptors are
+    kept as-is; on earlier hardware they are rewritten to plain pointer
+    arithmetic.
+  </Step>
+  <Step title="ttgir — Triton GPU IR">
+    Assigns memory layouts, selects tensor-core encodings via
+    `add_accelerate_matmul`, and applies the pipelining strategy appropriate for
+    the target CC.
+
+    - **CC 80 (Ampere):** classic multi-stage software pipeline + prefetch.
+    - **CC 89-90 (Ada/Hopper):** Warp-specialised `wgmma` pipeline via
+      `add_hopper_warpspec`.
+    - **CC ≥ 100 (Blackwell):** tensor-memory (`tmem`) allocation, warp
+      specialisation, and `tcgen05` MMA lowering.
+  </Step>
+  <Step title="llir — LLVM IR">
+    Lowers Triton GPU dialect to LLVM IR via the NVVM dialect, links
+    `libdevice.10.bc` for device math functions, then runs LLVM `-O3`.
+    The `nvptx64-nvidia-cuda` target triple and the correct `sm_XX[a]` processor
+    are applied here.
+  </Step>
+  <Step title="ptx — PTX assembly">
+    Translates LLVM IR to PTX text using `llvm.translate_to_asm`. The PTX
+    version header is patched to match the driver capability, and debug flags
+    are stripped unless `LLVM_EXTRACT_DI_LOCAL_VARIABLES=1` is set.
+  </Step>
+  <Step title="cubin — CUDA binary">
+    Invokes `ptxas` to compile PTX to a cubin. The full command line is printed
+    in error messages, giving a ready-to-reproduce command if `ptxas` fails.
+  </Step>
+</Steps>
+
+## Tensor core selection
+
+`tl.dot` operations are automatically lowered to the best available MMA instruction for the target architecture. You do not need to annotate your kernel — the `add_accelerate_matmul` pass selects the instruction based on operand dtypes and CC.
+
+| CC | Instruction family | Notes |
+|---|---|---|
+| 80 (Ampere) | `mma.sync.aligned` | FP16, BF16, FP32-TF32, INT8 |
+| 90 (Hopper) | `wgmma.mma_async` | Whole-warpgroup async MMA; requires warp specialisation |
+| ≥ 100 (Blackwell) | `tcgen05.mma` | Tensor memory-backed MMA |
+
+### TF32 precision
+
+By default, `tl.dot` on 32-bit float inputs uses TF32 on CC 80+, which truncates mantissa bits for higher throughput. Use the `TRITON_F32_DEFAULT` environment variable or the per-kernel `input_precision` parameter to change this:
+
+```python
+import os
+os.environ["TRITON_F32_DEFAULT"] = "ieee"   # full precision
+# or
+os.environ["TRITON_F32_DEFAULT"] = "tf32x3" # 3× TF32 emulation
+```
+
+## num_ctas and cluster launches (Hopper+)
+
+On CC 90+, kernels can use `num_ctas > 1` to group thread blocks into a cluster and share tensor memory across CTAs. This is only available from Hopper onward; passing `num_ctas > 1` on an earlier device raises a `ValueError`.
+
+```python
+@triton.jit
+def my_kernel(...):
+    ...
+
+my_kernel[grid](
+    ...,
+    num_warps=8,
+    num_ctas=2,     # Hopper+ only
+    num_stages=4,
+)
+```
+
+## Environment variables and knobs
+
+### PTXAS_OPTIONS
+
+Pass extra flags directly to `ptxas`. The string is split on spaces and appended to the `ptxas` command line.
+
+```bash
+# Print register allocation stats
+export PTXAS_OPTIONS="-v --warn-on-local-memory-usage"
+```
+
+```python
+import triton.knobs as knobs
+knobs.nvidia.ptxas_options = "-v --warn-on-local-memory-usage"
+```
+
+### Dumping intermediate representations
+
+<CodeGroup>
+
+```bash Environment variables
+# Dump MLIR IR before every pass
+export MLIR_ENABLE_DUMP=1
+
+# Dump per-stage IR and final cubin to a directory
+export TRITON_KERNEL_DUMP=1
+export TRITON_DUMP_DIR=/tmp/triton_dump
+
+# Dump LLVM IR before every LLVM pass
+export LLVM_IR_ENABLE_DUMP=1
+```
+
+```python Python knobs
+import triton.knobs as knobs
+knobs.compilation.dump_ir = True
+```
+
+</CodeGroup>
+
+### Kernel override workflow
+
+Replace a specific compilation stage with a hand-edited file for rapid experimentation:
+
+```bash
+export TRITON_ALWAYS_COMPILE=1
+export TRITON_KERNEL_DUMP=1
+export TRITON_DUMP_DIR=/tmp/dump
+export TRITON_KERNEL_OVERRIDE=1
+export TRITON_OVERRIDE_DIR=/tmp/override
+
+# 1. Run the kernel once to populate /tmp/dump/<hash>/
+# 2. cp -r /tmp/dump/<hash> /tmp/override/<hash>
+# 3. Edit the .ptx (or .ttgir, .llir, …) file
+# 4. Run the kernel again — Triton loads your override
+```
+
+### Additional NVIDIA-specific knobs
+
+| Variable | Effect |
+|---|---|
+| `PTXAS_OPTIONS` | Extra flags forwarded to `ptxas` |
+| `MLIR_ENABLE_DUMP` | Dump MLIR IR (all kernels or by name) |
+| `LLVM_IR_ENABLE_DUMP` | Dump LLVM IR before every LLVM pass |
+| `DISABLE_LLVM_OPT` | Disable LLVM optimisations (bool or flag list) |
+| `TRITON_F32_DEFAULT` | Default `tl.dot` float precision: `tf32`, `tf32x3`, `ieee` |
+| `TRITON_DEFAULT_FP_FUSION` | Enable/disable FP fusion (mul+add → fma) |
+| `TRITON_DISABLE_LINE_INFO` | Strip debug line info from PTX |
+
+## Performance tips
+
+<CardGroup cols={2}>
+  <Card title="Use num_stages=4+ on Hopper" icon="gauge">
+    The Hopper warp-specialised pipeline hides memory latency through async
+    copies. Increasing `num_stages` beyond the default 3 often yields meaningful
+    speedups on H100, especially for memory-bound kernels.
+  </Card>
+  <Card title="Prefer BF16 over FP16 on Ampere+" icon="bolt">
+    BF16 has the same throughput as FP16 on tensor cores but a wider dynamic
+    range, reducing the need for loss scaling in training workloads.
+  </Card>
+  <Card title="Profile register pressure" icon="chart-bar">
+    Add `PTXAS_OPTIONS=-v` to have `ptxas` print register usage and spill
+    counts. Lower `num_warps` or reduce tile sizes if spilling is significant.
+  </Card>
+  <Card title="Limit maxnreg for high occupancy" icon="sliders">
+    Pass `maxnreg=128` (or lower) to cap per-thread register count and increase
+    occupancy when your kernel is latency-bound rather than compute-bound.
+  </Card>
+</CardGroup>
